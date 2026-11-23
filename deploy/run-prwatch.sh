@@ -44,7 +44,25 @@ pick_python() {
   return 1
 }
 
+# A venv whose interpreter has been removed — upgrading Homebrew python from
+# 3.14 to 3.15 deletes python@3.14 and every symlink in .venv dangles. pick_python's
+# -x test then fails and we would fall through to PATH and report the far less
+# useful "nothing can import slack_sdk". Detect it here, not inside the function:
+# pick_python runs in a $( ) subshell, so anything it sets is discarded.
+VENV_BROKEN=""
+if [ ! -x "$PRBOARD_DIR/.venv/bin/python3" ] && [ -L "$PRBOARD_DIR/.venv/bin/python3" ]; then
+  VENV_BROKEN="$(readlink "$PRBOARD_DIR/.venv/bin/python3" 2>/dev/null || echo '?')"
+fi
+
 if ! PY="$(pick_python)"; then
+  if [ -n "${VENV_BROKEN:-}" ]; then
+    echo "prwatch: $PRBOARD_DIR/.venv is stale — its interpreter is gone" >&2
+    echo "  (bin/python3 -> $VENV_BROKEN, which no longer exists)." >&2
+    echo "  A Python upgrade does this. Recreate it:" >&2
+    echo "    rm -rf '$PRBOARD_DIR/.venv' && python3 -m venv '$PRBOARD_DIR/.venv' \\" >&2
+    echo "      && '$PRBOARD_DIR/.venv/bin/pip' install slack_sdk" >&2
+    exit 1
+  fi
   echo "prwatch: no python3 on PATH can 'import slack_sdk'." >&2
   echo "  Fix with one of:" >&2
   echo "    python3 -m venv '$PRBOARD_DIR/.venv' && '$PRBOARD_DIR/.venv/bin/pip' install slack_sdk" >&2
