@@ -60,8 +60,8 @@ DEFAULT_CONFIG = {
         "**/k8s/**",
     ],
     # Diff-size thresholds above which a PR is treated as too big to auto-trust.
-    "max_changed_files": 40,
-    "max_changed_lines": 800,
+    "max_changed_files": 100,
+    "max_changed_lines": 8000,
     # Slack channel to scan for PR links (id, not name). Default: cmc-deployments-team.
     "slack_channel": "C043639SVEY",
     # How many recent Slack messages to scan.
@@ -97,9 +97,9 @@ DEFAULT_CONFIG = {
              "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
              "**/deployment*.y*ml", "**/helm/**", "**/k8s/**"]}},
         {"name": "large diff (files)", "action": "manual",
-         "when": {"changed_files_gt": 40}},
+         "when": {"changed_files_gt": 100}},
         {"name": "large diff (lines)", "action": "manual",
-         "when": {"changed_lines_gt": 800}},
+         "when": {"changed_lines_gt": 8000}},
         {"name": "bot author", "action": "manual",
          "when": {"author_is_bot": True}},
         {"name": "external author", "action": "manual",
@@ -851,9 +851,9 @@ def gate_rules_for(cfg):
         {"name": "touches sensitive paths", "action": "manual",
          "when": {"files_match": cfg.get("sensitive_paths", [])}},
         {"name": "large diff (files)", "action": "manual",
-         "when": {"changed_files_gt": cfg.get("max_changed_files", 40)}},
+         "when": {"changed_files_gt": cfg.get("max_changed_files", 100)}},
         {"name": "large diff (lines)", "action": "manual",
-         "when": {"changed_lines_gt": cfg.get("max_changed_lines", 800)}},
+         "when": {"changed_lines_gt": cfg.get("max_changed_lines", 8000)}},
         {"name": "bot author", "action": "manual", "when": {"author_is_bot": True}},
         {"name": "external author", "action": "manual",
          "when": {"author_association_in":

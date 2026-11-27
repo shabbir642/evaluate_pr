@@ -52,7 +52,7 @@ cases = [
  ("2-approver you-only -> APPROVED_WAITING", FakeGH(mkpr(), checkruns=passing, protection=prot2, reviews=[approve(ME)]), "APPROVED_WAITING"),
  ("2-approver satisfied -> READY_TO_MERGE", FakeGH(mkpr(), checkruns=passing, protection=prot2, reviews=[approve("bob"), approve(ME)]), "READY_TO_MERGE"),
  ("changes requested -> CHANGES_REQUESTED", FakeGH(mkpr(), checkruns=passing, protection=prot1, reviews=[{"state":"CHANGES_REQUESTED","user":{"login":"bob"}}]), "CHANGES_REQUESTED"),
- ("large diff -> MANUAL_REVIEW", FakeGH(mkpr(changed_files=99), checkruns=passing, protection=prot1, reviews=[approve("bob")]), "MANUAL_REVIEW"),
+ ("large diff -> MANUAL_REVIEW", FakeGH(mkpr(changed_files=101), checkruns=passing, protection=prot1, reviews=[approve("bob")]), "MANUAL_REVIEW"),
  ("bot author -> MANUAL_REVIEW", FakeGH(mkpr(author="dependabot[bot]", utype="Bot"), checkruns=passing, protection=prot1, reviews=[approve("bob")]), "MANUAL_REVIEW"),
 ]
 

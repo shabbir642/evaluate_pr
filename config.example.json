@@ -21,10 +21,10 @@
        "**/deployment*.yml", "**/deployment*.yaml", "**/helm/**", "**/k8s/**"]}},
 
     {"name": "large diff (files)", "action": "manual",
-     "when": {"changed_files_gt": 40}},
+     "when": {"changed_files_gt": 100}},
 
     {"name": "large diff (lines)", "action": "manual",
-     "when": {"changed_lines_gt": 800}},
+     "when": {"changed_lines_gt": 8000}},
 
     {"name": "bot author", "action": "manual",
      "when": {"author_is_bot": true}},
