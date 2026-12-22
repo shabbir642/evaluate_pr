@@ -77,6 +77,14 @@ ALLOWED_SENDERS = {u.strip() for u in
                    os.environ.get("PRBOARD_ALLOWED_SENDERS", "").split(",")
                    if u.strip()}
 
+# A PR-raising bot may trigger a run only in the channels listed for it, and
+# only from a thread a permitted human started. trusted_bots: {bot_id: [channel]}.
+TRUSTED_BOTS = {b: set(chs) for b, chs in (CFG.get("trusted_bots") or {}).items()}
+# Slack user id -> GitHub login, so a bot-raised PR is acted on only when its
+# head branch belongs to the person who asked for it.
+SLACK_TO_GITHUB = CFG.get("slack_to_github") or {}
+_expected_head = {}   # (owner, repo, number) -> GitHub login the head must belong to
+
 _inflight = set()
 _lock = threading.Lock()
 
@@ -186,6 +194,12 @@ def handle_pr(owner, repo, number, web):
         gh = pb.GitHub(os.environ.get("GITHUB_TOKEN"),
                        os.environ.get("GITHUB_API_URL", "https://api.github.com"))
         me = gh.login()
+        want = _expected_head.pop(key, None)
+        if want is not None:
+            ok, why = head_owner_ok(gh, owner, repo, number, want)
+            if not ok:
+                log(f"{owner}/{repo}#{number} ignored: {why}")
+                return
         log(f"{owner}/{repo}#{number} watching (waiting for checks)…")
         ev = pb.wait_until_actionable(gh, CFG, owner, repo, number, me)
         if ev["verdict"] in pb.actionable_verdicts(CFG):
@@ -221,12 +235,81 @@ def handle_pr(owner, repo, number, web):
             _inflight.discard(key)
 
 
+def head_owner_ok(gh, owner, repo, number, login):
+    """Fail closed: the PR's head repo must be owned by `login`."""
+    try:
+        pr = gh.get(f"/repos/{owner}/{repo}/pulls/{number}")
+    except Exception as e:
+        return False, f"could not read the PR ({e})"
+    head_owner = (((pr or {}).get("head") or {}).get("repo") or {}).get("owner") or {}
+    got = head_owner.get("login")
+    if not got or got.lower() != login.lower():
+        return False, f"head branch belongs to {got or 'unknown'}, not {login}"
+    return True, ""
+
+
+def thread_parent(web, channel, thread_ts):
+    """The first message of a thread, or None if it cannot be read."""
+    try:
+        r = web.conversations_replies(channel=channel, ts=thread_ts, limit=1)
+        msgs = (r.get("messages") if hasattr(r, "get") else r["messages"]) or []
+        return msgs[0] if msgs and msgs[0].get("ts") == thread_ts else None
+    except Exception as e:
+        log(f"could not read thread parent {thread_ts}: {e}")
+        return None
+
+
+def _bot_trigger(client, event):
+    """
+    A trusted bot's reply counts as a request from whoever started the thread.
+    Returns (sender, text_to_scan, head_login) or None. Every unreadable or
+    unexpected input returns None.
+    """
+    bot, channel = event.get("bot_id"), event.get("channel")
+    if channel not in TRUSTED_BOTS.get(bot, ()):
+        return None
+    thread_ts = event.get("thread_ts")
+    if not thread_ts or thread_ts == event.get("ts"):
+        log(f"ignoring bot {bot}: not a thread reply")
+        return None
+    parent = thread_parent(getattr(client, "web_client", None), channel, thread_ts)
+    if not parent:
+        log(f"ignoring bot {bot}: thread parent unreadable")
+        return None
+    if parent.get("bot_id") or parent.get("app_id") or parent.get("subtype"):
+        log(f"ignoring bot {bot}: thread was not started by a person")
+        return None
+    starter = parent.get("user")
+    if not starter:
+        return None
+    login = SLACK_TO_GITHUB.get(starter)
+    if not login:
+        log(f"ignoring bot {bot}: no GitHub login mapped for thread starter {starter}")
+        return None
+    if starter != MY_SLACK_ID:
+        if ALLOWED_SENDERS and starter not in ALLOWED_SENDERS:
+            log(f"ignoring bot {bot}: thread starter {starter} not allowed")
+            return None
+        if f"<@{MY_SLACK_ID}>" not in (parent.get("text") or ""):
+            return None
+    return starter, event.get("text", "") or "", login
+
+
 def on_event(client, req):
     if req.type != "events_api":
         return
     client.send_socket_mode_response(SocketModeResponse(envelope_id=req.envelope_id))
     event = (req.payload or {}).get("event", {})
     if event.get("type") != "message":
+        return
+    head_login = None
+    if event.get("bot_id") and event.get("bot_id") in TRUSTED_BOTS and \
+            event.get("subtype") in (None, "bot_message"):
+        got = _bot_trigger(client, event)
+        if not got:
+            return
+        sender, text, head_login = got
+        _dispatch(client, event, sender, text, head_login, via=event.get("bot_id"))
         return
     if event.get("subtype"):          # ignore edits, joins, bot_message, etc.
         return
@@ -253,12 +336,19 @@ def on_event(client, req):
     text = event.get("text", "") or ""
     if not self_posted and MY_SLACK_ID and f"<@{MY_SLACK_ID}>" not in text:
         return
+    _dispatch(client, event, sender, text, None,
+              via=None, note=" (self-posted)" if self_posted else "")
+
+
+def _dispatch(client, event, sender, text, head_login, via=None, note=""):
     prs = set()
     for m in pb.GITHUB_PR_URL_RE.finditer(text):
         prs.add((m.group(1), m.group(2), int(m.group(3))))
     for owner, repo, number in prs:
+        if head_login:
+            _expected_head[(owner, repo, number)] = head_login
         log(f"trigger: {owner}/{repo}#{number} from Slack message by {sender}"
-            + (" (self-posted)" if self_posted else ""))
+            + (f" (via bot {via}, head must be {head_login})" if via else note))
         threading.Thread(target=handle_pr, args=(owner, repo, number, client.web_client),
                          daemon=True).start()
 
