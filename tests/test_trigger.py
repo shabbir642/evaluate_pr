@@ -156,7 +156,7 @@ pw = load_prwatch(PRBOARD_SLACK_USER=ME_SLACK)
 chk("module DRY_RUN false when unset", pw.DRY_RUN is False)
 
 # a dry run must reach prboard's engine with dry_run=True and write nothing
-pw = load_prwatch(PRBOARD_SLACK_USER=ME_SLACK, PRBOARD_DRY_RUN="1")
+pw = load_prwatch(PRBOARD_SLACK_USER=ME_SLACK, PRBOARD_DRY_RUN="1", PRBOARD_NOTIFY="0")   # no real banner
 seen = {}
 pw.pb = type("P", (), {
     "GitHub": staticmethod(lambda *a, **k: type("G", (), {"login": lambda s: "me"})()),

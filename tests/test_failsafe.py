@@ -38,6 +38,7 @@ class FakeGH:
         self._fail = set(fail); self.posts = []; self.puts = []
 
     def login(self): return ME
+    def branch_rule(self, owner, repo, base): raise pb.ApiError(403, "no access")
 
     def get(self, path, params=None):
         if path.endswith(f"/pulls/{self._pr['number']}"): return self._pr
@@ -53,7 +54,7 @@ class FakeGH:
     def get_paginated(self, path, params=None, cap=300):
         if "/reviews" in path:
             if "reviews" in self._fail: raise pb.ApiError(502, "bad gateway")
-            return self._reviews
+            return [{"commit_id": self._pr["head"]["sha"], **r} for r in self._reviews]
         if "/files" in path:
             if "files" in self._fail: raise pb.ApiError(502, "bad gateway")
             return self._files
@@ -115,9 +116,9 @@ chk("both check endpoints 502 -> MANUAL_REVIEW", verdict(gh) == "MANUAL_REVIEW")
 gh = FakeGH(mkpr(), reviews=[approve("bob")], fail=("reviews",))
 chk("reviews fetch 502 -> MANUAL_REVIEW", verdict(gh) == "MANUAL_REVIEW")
 
-# one endpoint up, the other down, and the live one reports a real result
+# one endpoint up, the other down: the one we can't read may hold the failing check
 gh = FakeGH(mkpr(), reviews=[approve("bob")], fail=("status",))
-chk("check-runs readable, statuses 502 -> READY_TO_MERGE", verdict(gh) == "READY_TO_MERGE")
+chk("check-runs readable, statuses 502 -> MANUAL_REVIEW", verdict(gh) == "MANUAL_REVIEW")
 
 # truncation means we cannot know every changed path
 gh = FakeGH(mkpr(changed_files=900), reviews=[approve("bob")],
@@ -207,7 +208,7 @@ try:
     chk("missing --config raises", False)
 except SystemExit as e:
     chk("missing --config raises", "no such file" in str(e))
-chk("load_config(None) still works", pb.load_config(None)["merge_method"] == "squash")
+chk("load_config(None) still works", pb.load_config(None)["merge_method"] == "merge")
 
 # --- 8. APPROVED_WAITING never claims a negative number of reviewers -------
 class BehindGH(FakeGH):

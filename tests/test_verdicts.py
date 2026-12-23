@@ -11,6 +11,7 @@ class FakeGH:
         self._pr=pr; self._reviews=reviews or []; self._checkruns=checkruns or {"check_runs":[]}
         self._status=status or {"statuses":[]}; self._protection=protection; self._files=files or []
     def login(self): return ME
+    def branch_rule(self, owner, repo, base): raise pb.ApiError(403, "no access")
     def get(self, path, params=None):
         if path.endswith(f"/pulls/{self._pr['number']}"): return self._pr
         if "/check-runs" in path: return self._checkruns
@@ -20,7 +21,7 @@ class FakeGH:
             return self._protection
         raise pb.ApiError(404, path)
     def get_paginated(self, path, params=None, cap=300):
-        if "/reviews" in path: return self._reviews
+        if "/reviews" in path: return [{"commit_id": self._pr["head"]["sha"], **r} for r in self._reviews]
         if "/files" in path: return self._files
         return []
 

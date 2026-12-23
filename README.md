@@ -58,7 +58,7 @@ Settings: `DATABASE_URL`, `TOKEN_KEY` (32 random bytes, base64url), `PUBLIC_URL`
 ## Running tests
 
 ```bash
-for t in verdicts actions rules failsafe trigger window progress mergeability notify; do python3 tests/test_$t.py || break; done
+for t in tests/test_*.py; do python3 $t || break; done
 ```
 
 No network or tokens needed — they run against a mocked GitHub (and, for
@@ -115,8 +115,8 @@ Requires Python 3.8+. No pip install (standard library only).
 ```bash
 # 1. GitHub auth — easiest is to reuse your gh login:
 export GITHUB_TOKEN=$(gh auth token)
-# ...or a fine-grained PAT with: Contents (read), Pull requests (read),
-#    on the vmockinc repos you review.
+# ...or a classic token with the repo scope. A fine-grained one can't read
+#    check runs, so every PR would come out as MANUAL_REVIEW.
 
 # 2. (optional) config
 mkdir -p ~/.config/prboard
@@ -194,10 +194,12 @@ evaluating…`. It turns itself off when stderr isn't a terminal, so pipes,
 
 ## Notes & limitations
 
-- **Branch protection** may be unreadable without admin rights on the repo. If
-  so, prboard falls back to `default_required_approvals` (1) and still works —
-  it just can't confirm the exact required-check list. The verdicts stay
-  conservative (a PR is only `READY` when approvals and checks both pass).
+- **Branch protection** is read without admin rights: how many approvals and
+  which checks a branch needs. If GitHub doesn't answer that, prboard falls back
+  to `default_required_approvals` (1). The verdicts stay conservative (a PR is
+  only `READY` when approvals and checks both pass).
+- **Approvals count for the latest commit only.** After a push, someone has to
+  approve again, even where GitHub itself would still accept the old approval.
 - `mergeable` is computed asynchronously by GitHub; a brand-new PR may show
   `computing…` for a few seconds — just re-run.
 - Rate limits: each PR costs ~5 API calls. The review-requested feed is usually
@@ -228,7 +230,7 @@ Safety controls (in `config.json`):
 
 - `enable_auto_merge` — **false by default.** With `--apply` it will *approve*
   but not *merge* until you set this true. Flip it on only once dry-runs look right.
-- `merge_method` — `squash` | `merge` | `rebase`.
+- `merge_method` — `merge` (default) | `squash` | `rebase`.
 - `enabled` — master kill switch; `false` = never act. Env `PRBOARD_DISABLE=1`
   does the same instantly.
 - `audit_log` — every approve/merge is appended here with timestamp + SHA.
@@ -270,15 +272,16 @@ Two globs, matched on the check's name, override that per check:
 `blocking` wins over `advisory`. With neither set, the strict fallback is
 unchanged.
 
-Required checks are read from classic branch protection (needs admin) and, 
-failing that, from repository rulesets (`/rules/branches/{branch}`, which needs
-only read access). If neither can be read, a red check keeps blocking — the
-strict reading, not the permissive one.
+Required checks and approvals are read from classic branch protection and from
+repository rulesets (`/rules/branches/{branch}`); neither needs admin rights,
+and the stricter one wins. If neither can be read, a red check keeps blocking —
+the strict reading, not the permissive one.
 
 Things that deliberately fail *closed* — each resolves to `MANUAL_REVIEW`, which
 the action engine never touches:
 
-- a GitHub endpoint the gates depend on (changed files, reviews, checks) can't be read
+- a GitHub endpoint the gates depend on (changed files, reviews, checks) can't be read,
+  or only part of the checks could
 - the changed-file list is truncated, so the path gates can't have seen everything
 - a gate rule names a predicate that doesn't exist (run with `--json` to see it;
   startup also prints a warning, and `validate_gate_rules` lists every problem)

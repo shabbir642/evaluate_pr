@@ -64,7 +64,7 @@ Status — PENDING / to verify (pick up here)
 Never run against live GitHub. Built in a session with no GitHub connection, so the real approve/merge REST calls are untested end-to-end. First live run should be --apply --dry-run, then a throwaway PR.
 Slack app not created yet. prwatch.py needs a Socket Mode app: app-level token (xapp-, connections:write), bot token (xoxb-, channels:history/groups:history + chat:write), event sub message.channels, and the bot invited to #cmc-deployments-team. Channel id is C043639SVEY; author's Slack id is U02LS4K29KQ.
 launchd plist paths are placeholders (/Users/USERNAME/tools/prboard) — edit before installing.
-Branch protection read needs repo admin; without it the engine falls back to default_required_approvals (1). Verify against a real repo whether the required-approval counts and required-check lists are being read correctly.
+Branch protection is read through GraphQL when the token isn't a repo admin's; only if that fails too does the engine fall back to default_required_approvals (1). Verify against a real repo whether the required-approval counts and required-check lists are being read correctly.
 Module detection: VMock PRs encode module as [Career Fit][New Admin] bracket tags in the summary (the Jira components field is empty). Any module-based rule should match those tags, not components.
 Behavior to confirm: the engine will merge a PR the author was only mentioned in if it already has enough approvals from others (verdict READY_TO_MERGE without his approval). Decide if that's wanted or should be restricted to PRs he personally approved.
 Laptop sleep: launchd/the listener only run while the Mac is awake and logged in. True 24/7 would need a server.

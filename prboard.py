@@ -7,7 +7,7 @@ channel feed), evaluates every safety gate, and prints a verdict per PR.
 It NEVER approves, merges, or changes anything. Stdlib only — no pip install.
 
 Usage:
-    export GITHUB_TOKEN=$(gh auth token)      # or a fine-grained PAT
+    export GITHUB_TOKEN=$(gh auth token)      # or a classic PAT with repo scope
     ./prboard.py                              # GitHub review-requested feed
     ./prboard.py --slack                      # also scan the Slack channel
     ./prboard.py --repo vmockinc/cmc-student-view   # one repo's open PRs
@@ -113,7 +113,7 @@ DEFAULT_CONFIG = {
     # --- action mode (only used with --apply) ---------------------------
     "enabled": True,                 # master kill switch; false = never act
     "enable_auto_merge": False,      # must be true before it will MERGE
-    "merge_method": "squash",        # squash | merge | rebase
+    "merge_method": "merge",         # merge | squash | rebase
     "audit_log": "~/.local/share/prboard/audit.log",
     "wait_timeout_seconds": 1800,    # how long to wait for checks to go green
     "wait_interval_seconds": 30,
@@ -379,6 +379,23 @@ class GitHub:
         data, _ = _request(self.api + path, self.headers, method="PUT", data=body)
         return data
 
+    def branch_rule(self, owner, repo, base):
+        """
+        What classic branch protection asks for: {"approvals": n or None,
+        "contexts": {check names}}. GraphQL tells any token that can read the
+        repo; the REST endpoint for the same rule is for admins only.
+        """
+        got = self.post("/graphql", {
+            "query": "query($owner: String!, $repo: String!, $ref: String!) {"
+                     " repository(owner: $owner, name: $repo) { ref(qualifiedName: $ref) {"
+                     " refUpdateRule { requiredApprovingReviewCount requiredStatusCheckContexts } } } }",
+            "variables": {"owner": owner, "repo": repo, "ref": f"refs/heads/{base}"}}) or {}
+        if got.get("errors") or not (got.get("data") or {}).get("repository"):
+            raise ApiError(502, str((got.get("errors") or [{}])[0].get("message") or "no data"))
+        rule = (got["data"]["repository"].get("ref") or {}).get("refUpdateRule") or {}
+        return {"approvals": rule.get("requiredApprovingReviewCount"),
+                "contexts": set(rule.get("requiredStatusCheckContexts") or [])}
+
     def login(self):
         if self._login is None:
             self._login = self.get("/user")["login"]
@@ -528,15 +545,21 @@ def discover_from_slack(cfg, since=None):
 # ----------------------------------------------------------------------------
 # Evaluation: the safety checklist, per PR
 # ----------------------------------------------------------------------------
-def _latest_reviews(reviews):
-    """Latest non-comment review state per user."""
+def _latest_reviews(reviews, head_sha):
+    """
+    Latest non-comment review state per user. An approval is of one commit: one
+    given for another commit than `head_sha` comes back as APPROVED_OLDER,
+    because nobody has said yes to what would be merged now. (GitHub reports
+    commit_id as null once a force-push has dropped the commit.)
+    """
     latest = {}
     for r in reviews:
         state = r.get("state")
         if state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
             user = (r.get("user") or {}).get("login")
             if user:
-                latest[user] = state
+                older = state == "APPROVED" and r.get("commit_id") != head_sha
+                latest[user] = "APPROVED_OLDER" if older else state
     return latest
 
 
@@ -553,17 +576,25 @@ def _check_state(gh, owner, repo, sha, required_contexts):
     """
     runs, runs_err = [], None
     try:
-        cr = gh.get(f"/repos/{owner}/{repo}/commits/{sha}/check-runs")
+        cr = gh.get(f"/repos/{owner}/{repo}/commits/{sha}/check-runs", {"per_page": 100})
         runs = cr.get("check_runs", []) if cr else []
+        total = (cr or {}).get("total_count") or 0
+        if total > len(runs):
+            runs_err = f"only {len(runs)} of {total} could be read"
     except ApiError as e:
         runs_err = e
     statuses, statuses_err = {}, None
     try:
-        st = gh.get(f"/repos/{owner}/{repo}/commits/{sha}/status")
+        st = gh.get(f"/repos/{owner}/{repo}/commits/{sha}/status", {"per_page": 100})
         for s in (st.get("statuses", []) if st else []):
             statuses[s.get("context")] = s.get("state")  # success/pending/failure/error
     except ApiError as e:
         statuses_err = e
+    # A source we could not read, or not completely, might be hiding a failing
+    # check, however green the other one looks.
+    err = runs_err or statuses_err
+    if err is not None:
+        return "error", f"could not read checks ({err})", [], []
 
     def classify(name, status, conclusion):
         if status and status != "completed":
@@ -588,10 +619,6 @@ def _check_state(gh, owner, repo, sha, required_contexts):
             results[ctx] = "failing"
 
     if not results:
-        # An endpoint we could not read might have been hiding a failing check.
-        err = runs_err or statuses_err
-        if err is not None:
-            return "error", f"could not read checks ({err})", [], []
         return "none", "no checks reported", [], []
 
     if required_contexts:
@@ -690,9 +717,15 @@ def _branch_protection(gh, owner, repo, base):
         prot = gh.get(f"/repos/{owner}/{repo}/branches/{base}/protection")
     except ApiError:
         # Classic protection needs admin; a plain PAT gets 403/404 here. That
-        # is not evidence the branch is unprotected, so fall through to
-        # rulesets rather than concluding anything.
+        # is not evidence the branch is unprotected, so ask the way that any
+        # token may, and stay strict if that fails too.
         prot = None
+        try:
+            rule = gh.branch_rule(owner, repo, base)
+            classic_known = True
+            approvals, contexts = rule["approvals"], set(rule["contexts"])
+        except ApiError:
+            pass
     if prot:
         classic_known = True
         req_reviews = (prot.get("required_pull_request_reviews") or {})
@@ -924,10 +957,11 @@ def evaluate_pr(gh, cfg, owner, repo, number, me):
     except ApiError as e:
         reviews = []
         gate_errors.append(f"could not read reviews ({e}) — approval state unknown")
-    latest = _latest_reviews(reviews)
+    latest = _latest_reviews(reviews, head_sha)
     approvals = sum(1 for s in latest.values() if s == "APPROVED")
     changes_requested = any(s == "CHANGES_REQUESTED" for s in latest.values())
     you_approved = latest.get(me) == "APPROVED"
+    older = sorted(u for u, s in latest.items() if s == "APPROVED_OLDER")
 
     req_approvals, req_contexts, prot_known = _branch_protection(
         gh, owner, repo, base)
@@ -1085,10 +1119,14 @@ def evaluate_pr(gh, cfg, owner, repo, number, me):
         else:
             reasons.append(f"you approved; {approvals}/{req_approvals} approvals "
                            f"but state={mergeable_state}")
+        if older:
+            reasons.append(f"approved an older commit only: {_names(older)}")
         return out
 
     out["verdict"] = "NEEDS_YOUR_APPROVAL"
     reasons.append(f"green, {approvals}/{req_approvals} approvals, {check_detail}")
+    if older:
+        reasons.append(f"approved an older commit only: {_names(older)}")
     if mergeable_state == "behind":
         reasons.append("branch is behind base (would need update before merge)")
     return out
@@ -1231,13 +1269,13 @@ def apply_pr(gh, cfg, owner, repo, number, me, dry_run=False):
         if not cfg.get("enable_auto_merge", False):
             actions.append("ready to merge; auto-merge disabled in config")
         elif dry_run:
-            actions.append(f"would MERGE ({cfg.get('merge_method', 'squash')})")
+            actions.append(f"would MERGE ({cfg.get('merge_method', 'merge')})")
         else:
             try:
                 gh.put(f"/repos/{owner}/{repo}/pulls/{number}/merge",
-                       {"merge_method": cfg.get("merge_method", "squash"),
+                       {"merge_method": cfg.get("merge_method", "merge"),
                         "sha": head_sha})
-                actions.append(f"MERGED ({cfg.get('merge_method', 'squash')})")
+                actions.append(f"MERGED ({cfg.get('merge_method', 'merge')})")
                 _audit(cfg, f"{owner}/{repo}#{number} MERGE {head_sha}")
             except ApiError as e:
                 actions.append(f"merge failed: {e}")

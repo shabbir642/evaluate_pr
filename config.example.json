@@ -50,7 +50,7 @@
 
   "enabled": true,
   "enable_auto_merge": false,
-  "merge_method": "squash",
+  "merge_method": "merge",
   "audit_log": "~/.local/share/prboard/audit.log",
   "wait_timeout_seconds": 1800,
   "wait_interval_seconds": 30,

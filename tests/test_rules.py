@@ -9,6 +9,7 @@ class FakeGH:
         self._cr={"check_runs":[{"name":"ci","status":"completed","conclusion":"success"}]}
         self._prot={"required_pull_request_reviews":{"required_approving_review_count":1},"required_status_checks":{"contexts":[]}}
     def login(self): return ME
+    def branch_rule(self, owner, repo, base): raise pb.ApiError(403, "no access")
     def get(self,p,params=None):
         if p.endswith("/pulls/1"): return self._pr
         if "/check-runs" in p: return self._cr
@@ -16,7 +17,8 @@ class FakeGH:
         if "/protection" in p: return self._prot
         raise pb.ApiError(404,p)
     def get_paginated(self,p,params=None,cap=300):
-        return self._reviews if "/reviews" in p else (self._files if "/files" in p else [])
+        if "/reviews" in p: return [{"commit_id": self._pr["head"]["sha"], **r} for r in self._reviews]
+        return self._files if "/files" in p else []
 
 def mkpr(base="develop",title="PR 1",labels=None):
     return {"number":1,"state":"open","merged":False,"title":title,"base":{"ref":base},

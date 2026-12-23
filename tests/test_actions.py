@@ -12,6 +12,7 @@ class FakeGH:
         self._checkruns=checkruns or {"check_runs":[{"name":"ci","status":"completed","conclusion":"success"}]}
         self._protection=protection; self._files=files or []; self.posts=[]; self.puts=[]
     def login(self): return ME
+    def branch_rule(self, owner, repo, base): raise pb.ApiError(403, "no access")
     def get(self, path, params=None):
         if path.endswith(f"/pulls/{self._pr['number']}"): return self._pr
         if "/check-runs" in path: return self._checkruns
@@ -21,7 +22,7 @@ class FakeGH:
             return self._protection
         raise pb.ApiError(404, path)
     def get_paginated(self, path, params=None, cap=300):
-        if "/reviews" in path: return self._reviews
+        if "/reviews" in path: return [{"commit_id": self._pr["head"]["sha"], **r} for r in self._reviews]
         if "/files" in path: return self._files
         return []
     def post(self, path, body):
@@ -55,7 +56,7 @@ ev=pb.apply_pr(gh,cfg(enable_auto_merge=True),"o","r",1,ME,dry_run=False)
 check("live approves once", len(gh.posts)==1 and gh.posts[0][1]["event"]=="APPROVE")
 check("live approve pins sha", gh.posts[0][1]["commit_id"]=="deadbeefcafe")
 check("live merges once", len(gh.puts)==1 and gh.puts[0][1]["sha"]=="deadbeefcafe")
-check("merge method squash", gh.puts[0][1]["merge_method"]=="squash")
+check("merge method merge", gh.puts[0][1]["merge_method"]=="merge")
 check("action reports MERGED", "MERGED" in ev["action"])
 
 gh=FakeGH(mkpr(base="master"), protection=prot1)

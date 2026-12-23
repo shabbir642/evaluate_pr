@@ -46,6 +46,7 @@ class FakeGH:
         self.posts = []; self.puts = []
 
     def login(self): return ME
+    def branch_rule(self, owner, repo, base): raise pb.ApiError(403, "no access")
 
     def get(self, path, params=None):
         if path.endswith("/pulls/1"): return self._pr
@@ -60,7 +61,7 @@ class FakeGH:
         raise pb.ApiError(404, path)
 
     def get_paginated(self, path, params=None, cap=300):
-        if "/reviews" in path: return self._reviews
+        if "/reviews" in path: return [{"commit_id": self._pr["head"]["sha"], **r} for r in self._reviews]
         if "/files" in path: return [{"filename": "src/a.js"}]
         return []
 
