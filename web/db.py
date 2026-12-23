@@ -1,0 +1,130 @@
+"""
+The dashboard's Postgres tables, in their own schema (EVAL_DB_SCHEMA, default
+evaluate_pr), created on first use.
+
+Every statement and transaction here is safe to run twice, so a connection that
+dropped (a database waking up, a network blip) is retried once on a fresh one.
+"""
+import os
+import threading
+
+_pool = None
+_ready = False
+_lock = threading.Lock()
+
+_DDL = [
+    # People who have added a token. Someone signed in without one is only in `sessions`.
+    """CREATE TABLE IF NOT EXISTS {s}.people (
+         github_id bigint PRIMARY KEY,
+         login text NOT NULL, name text NOT NULL, avatar text NOT NULL,
+         rights_at timestamptz,
+         created_at timestamptz NOT NULL DEFAULT now())""",
+    # sealed: see crypto.py. problem: why GitHub no longer takes the token.
+    """CREATE TABLE IF NOT EXISTS {s}.tokens (
+         github_id bigint PRIMARY KEY REFERENCES {s}.people ON DELETE CASCADE,
+         sealed bytea NOT NULL, last4 text NOT NULL,
+         expires_at timestamptz, problem text,
+         added_at timestamptz NOT NULL DEFAULT now())""",
+    # Only the hash of a session id is stored: reading the table signs nobody in.
+    """CREATE TABLE IF NOT EXISTS {s}.sessions (
+         id_hash bytea PRIMARY KEY,
+         github_id bigint NOT NULL,
+         login text NOT NULL, name text NOT NULL, avatar text NOT NULL,
+         expires_at timestamptz NOT NULL)""",
+    # What each person's token reaches, as GitHub last said.
+    """CREATE TABLE IF NOT EXISTS {s}.repo_rights (
+         github_id bigint NOT NULL REFERENCES {s}.people ON DELETE CASCADE,
+         repo text NOT NULL, permission text NOT NULL, archived boolean NOT NULL,
+         PRIMARY KEY (github_id, repo))""",
+]
+
+
+def schema_name():
+    return os.environ.get("EVAL_DB_SCHEMA") or "evaluate_pr"
+
+
+def _sql(text):
+    """SQL with {s} replaced by the quoted schema name."""
+    from psycopg import sql
+    return sql.SQL(text).format(s=sql.Identifier(schema_name()))
+
+
+def _get_pool():
+    global _pool
+    with _lock:
+        if _pool is None:
+            from psycopg_pool import ConnectionPool
+            # Idle connections close after a minute, so the database can sleep.
+            # A transaction-mode pooler in between means no prepared statements.
+            _pool = ConnectionPool(
+                os.environ["DATABASE_URL"], min_size=0, max_size=4, max_idle=60,
+                timeout=15, open=True, name="evaluate-pr",
+                kwargs={"autocommit": True, "prepare_threshold": None,
+                        "connect_timeout": 10, "application_name": "evaluate-pr"})
+        return _pool
+
+
+def _ensure_schema(conn):
+    global _ready
+    if _ready:
+        return
+    with _lock:             # concurrent CREATE TABLE IF NOT EXISTS can still collide
+        if _ready:
+            return
+        if not conn.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s",
+                            (schema_name(),)).fetchone():
+            conn.execute(_sql("CREATE SCHEMA {s}"))
+        for statement in _DDL:
+            conn.execute(_sql(statement))
+        _ready = True
+
+
+class Tx:
+    """Statements inside one transaction."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def run(self, text, params=None):
+        return self._conn.execute(_sql(text), params).rowcount
+
+    def rows(self, text, params=None):
+        return self._conn.execute(_sql(text), params).fetchall()
+
+    def many(self, text, params):
+        with self._conn.cursor() as cur:
+            cur.executemany(_sql(text), params)
+
+
+def tx(work):
+    """work(Tx) in one transaction; returns what it returns."""
+    import psycopg
+    for attempt in (1, 2):
+        try:
+            with _get_pool().connection() as conn:
+                _ensure_schema(conn)
+                with conn.transaction():
+                    return work(Tx(conn))
+        except psycopg.OperationalError:
+            if attempt == 2:
+                raise
+
+
+def run(text, params=None):
+    return tx(lambda t: t.run(text, params))
+
+
+def rows(text, params=None):
+    return tx(lambda t: t.rows(text, params))
+
+
+def row(text, params=None):
+    found = rows(text, params)
+    return found[0] if found else None
+
+
+def reset_for_tests():
+    global _pool, _ready
+    if _pool is not None:
+        _pool.close()
+    _pool, _ready = None, False

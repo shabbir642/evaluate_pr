@@ -1,0 +1,84 @@
+# Tests on every push and pull request; a push to master (or, while it is being built, to dashboard) then deploys the
+# dashboard to https://evaluate-pr.vmock.fun.
+#
+# The server builds this commit itself from this repo. The job only sends the app's env, made from this repo's Actions
+# secrets, over one SSH connection whose key can run nothing but the server's evaluate-pr-ci-gate.
+#
+# Secrets (Settings > Secrets and variables > Actions):
+#   DEPLOY_SSH_KEY, DEPLOY_KNOWN_HOSTS          the gate's key and the server's host key
+#   GH_OAUTH_CLIENT_ID, GH_OAUTH_CLIENT_SECRET  the GitHub OAuth app people sign in with
+#   DATABASE_URL                                Postgres
+# A secret change needs a deploy to reach the server.
+name: deploy
+on:
+  push:
+    branches: [master, dashboard]
+  pull_request:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: { contents: read }
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: { POSTGRES_PASSWORD: test }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 2s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: engine
+        run: for t in tests/test_*.py; do python3 "$t" || exit 1; done
+      - name: dashboard
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q -r requirements-dev.txt
+          "$RUNNER_TEMP/venv/bin/pytest" -q tests/web
+
+  deploy:
+    needs: test
+    if: github.event_name != 'pull_request' && contains(fromJSON('["refs/heads/master", "refs/heads/dashboard"]'), github.ref)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    concurrency: { group: deploy-box, cancel-in-progress: false }
+    steps:
+      - name: send the env and deploy this commit (one SSH connection to the forced-command gate)
+        env:
+          SECRETS: ${{ toJSON(secrets) }}
+          SHA: ${{ github.sha }}
+        run: |
+          for k in DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS DATABASE_URL GH_OAUTH_CLIENT_ID GH_OAUTH_CLIENT_SECRET; do
+            if ! jq -e --arg k "$k" '(.[$k] // "") != ""' <<<"$SECRETS" >/dev/null; then
+              echo "::error::Actions secret $k is missing"; exit 1
+            fi
+          done
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          jq -r .DEPLOY_SSH_KEY <<<"$SECRETS" >"$d/key"
+          chmod 600 "$d/key"
+          jq -r .DEPLOY_KNOWN_HOSTS <<<"$SECRETS" >"$d/known_hosts"
+          jq -r 'to_entries[] | select(.key | test("^(DATABASE_URL|GH_OAUTH_CLIENT_(ID|SECRET))$")) | "\(.key)=\(.value)"' \
+            <<<"$SECRETS" |
+            ssh -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$d/known_hosts" -o ConnectTimeout=20 -o ServerAliveInterval=15 \
+              -o ServerAliveCountMax=8 root@139.84.170.189 deploy "$SHA"
+      - name: check https://evaluate-pr.vmock.fun answers
+        run: |
+          for _ in $(seq 1 24); do
+            if [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 https://evaluate-pr.vmock.fun/)" = 200 ]; then
+              echo "up"; exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::https://evaluate-pr.vmock.fun/ is not answering 200"
+          exit 1

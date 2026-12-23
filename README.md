@@ -21,6 +21,7 @@ prboard/
   prboard.py                 engine: verdicts + approve/merge
   prwatch.py                 Slack Socket Mode listener (event trigger)
   config.example.json        copy to ~/.config/prboard/config.json and edit
+  web/                       hosted dashboard (see below)
   deploy/
     run-prwatch.sh           launchd wrapper (loads secrets)
     com.vmock.prwatch.plist  launchd agent
@@ -29,6 +30,23 @@ prboard/
                              test_failsafe / test_trigger / test_window
                              test_progress / test_mergeability / test_notify
 ```
+
+## Hosted dashboard
+
+`web/` runs at https://evaluate-pr.vmock.fun. People sign in with GitHub, add their own classic token (`repo`
+scope), and see which of the org's repos they can approve in.
+
+- Tokens are stored encrypted. The key (`TOKEN_KEY`) exists only on the server, so the database alone opens none.
+- A token is accepted only from the account that is signed in, and only if it opens the org's private repos.
+- Signing in asks GitHub for no access. It only says who someone is.
+
+```bash
+pip install -r requirements-dev.txt
+TEST_DATABASE_URL=postgresql://... pytest tests/web     # creates and uses the schema evaluate_pr_test
+```
+
+Settings: `DATABASE_URL`, `TOKEN_KEY` (32 random bytes, base64url), `PUBLIC_URL`, `EVAL_ORG`, `GH_OAUTH_CLIENT_ID`,
+`GH_OAUTH_CLIENT_SECRET`. A push to `master` tests and deploys it (`.github/workflows/deploy.yml`).
 
 ## Running tests
 

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Evaluate PR</title>
+<meta name="robots" content="noindex">
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="/assets/bricolage-grotesque.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/app.css">
+<script src="/assets/app.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <span class="brand">Evaluate PR</span>
+  <span class="account">
+    <img class="avatar" alt="" width="28" height="28" hidden>
+    <span class="login"></span>
+    <button type="button" class="link" id="signout">Sign out</button>
+  </span>
+</header>
+
+<main class="page">
+  <p class="notice" id="notice" role="alert" hidden></p>
+
+  <section id="connect" aria-labelledby="connect-title" hidden>
+    <h1 id="connect-title">Add your GitHub token</h1>
+    <p class="lede">It shows the repos you can reach, and approves in your own name when you say so.</p>
+    <ol class="steps">
+      <li>
+        <a class="strong" href="https://github.com/settings/tokens/new?scopes=repo&amp;description=evaluate-pr" target="_blank" rel="noopener">Create a token on GitHub</a>
+        <p>The repo scope is already ticked. Pick an expiry, then press Generate token.</p>
+      </li>
+      <li>
+        <form id="token-form" method="post" action="/api/token" novalidate>
+          <label for="token">Paste it here</label>
+          <div class="field">
+            <input id="token" name="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ghp_" aria-describedby="token-problem">
+            <button type="submit" class="button">Add token</button>
+          </div>
+          <p class="problem" id="token-problem" role="alert"></p>
+        </form>
+      </li>
+    </ol>
+    <p class="aside">It's stored encrypted, only used for what you do here, and you can remove it at any time.</p>
+    <button type="button" class="link" id="keep" hidden>Keep the current token</button>
+  </section>
+
+  <div id="home" class="home" hidden>
+    <section aria-labelledby="repos-title">
+      <h1 id="repos-title">Checking your repos</h1>
+      <div class="tools">
+        <div class="toggle" role="group" aria-label="Which repos to show">
+          <button type="button" data-show="approve" aria-pressed="true">Can approve</button>
+          <button type="button" data-show="all" aria-pressed="false">All</button>
+        </div>
+        <input id="find" type="search" placeholder="Find a repo" aria-label="Find a repo" autocomplete="off">
+      </div>
+      <ul class="repos" id="repos"></ul>
+      <p class="empty" id="empty" hidden></p>
+      <p class="aside"><span id="checked"></span> <button type="button" class="link" id="refresh">Check again</button></p>
+    </section>
+
+    <aside class="card" aria-labelledby="token-title">
+      <h2 id="token-title">Your token</h2>
+      <p class="tail"></p>
+      <p class="expiry"></p>
+      <div class="actions">
+        <button type="button" class="link" id="replace">Replace</button>
+        <button type="button" class="link" id="remove">Remove</button>
+      </div>
+      <div class="confirm" hidden>
+        <p>Remove it? You can't approve here until you add another one.</p>
+        <button type="button" class="button quiet" id="remove-yes">Remove token</button>
+        <button type="button" class="link" id="remove-no">Keep it</button>
+      </div>
+    </aside>
+  </div>
+</main>
+</body>
+</html>
