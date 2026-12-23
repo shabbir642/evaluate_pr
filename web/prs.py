@@ -273,6 +273,13 @@ def _checks(node, required):
     return {**out, "missing": sorted(missing)}
 
 
+SENSITIVE = "It changes sensitive files"
+
+
+def size_warning(files, lines):
+    return f"It's big: {_count(files, 'file')}, {_count(lines, 'line')}."
+
+
 def _flags(node):
     """What the engine's gate rules say about it, in words for the page. The base branch is left to the caller."""
     ctx = {"base": node["baseRefName"], "repo": f"{github.org()}/{node.get('repo', '')}", "title": node["title"],
@@ -281,7 +288,7 @@ def _flags(node):
            "is_bot": (node["author"] or {}).get("__typename") == "Bot",
            "author_association": node["authorAssociation"], "labels": _labels(node)}
     manual, skip = prboard.apply_gate_rules(prboard.gate_rules_for(prboard.DEFAULT_CONFIG), ctx)
-    big = f"It's big: {_count(ctx['changed_files'], 'file')}, {_count(ctx['changed_lines'], 'line')}."
+    big = size_warning(ctx["changed_files"], ctx["changed_lines"])
     out = []
     for reason in skip + manual:
         if reason.startswith("targets protected branch"):
@@ -289,7 +296,7 @@ def _flags(node):
         what, _, detail = reason.partition(": ")
         out.append({
             "hold / WIP label": "It's labelled as on hold.",
-            "touches sensitive paths": f"It changes sensitive files: {detail}.",
+            "touches sensitive paths": f"{SENSITIVE}: {detail}.",
             "large diff (files)": big, "large diff (lines)": big,
             "bot author": "A bot raised it.",
             "external author": "Someone from outside the org raised it.",

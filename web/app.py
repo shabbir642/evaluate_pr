@@ -229,6 +229,14 @@ def create_app():
         automatic.switch(g.me, body["on"], body["merge"])
         return automatic_page()
 
+    @app.post("/api/automatic/rules")
+    def automatic_rules():
+        body = request.get_json(silent=True)
+        if not automatic.complete(body):
+            return _error(400, "That request was incomplete. Reload the page and try again.")
+        automatic.set_rules(g.me, body)
+        return automatic_page()
+
     return app
 
 

@@ -46,8 +46,10 @@ name, and only where GitHub lets them.
 - Automatic approval (`web/automatic.py`) is on by default, merging included, for everyone who adds a token. The page
   says so and has a button to switch it off. PR links that people post in the team's Slack channel are approved and
   merged in their name, under the rules shown next to the switches: into `uat`, every check green for a minute, none of
-  the engine's gate rules, and none of it their own code. Nothing else counts as asking: no review requests, no
-  messages from apps, no replies in a thread. The bot says how it went in the thread under each link.
+  the engine's gate rules, and none of it their own code. Some of these everyone can change for themselves on the same
+  page: which checks may fail, how big a PR may be, repos to leave out, PRs without checks, and merging PRs with
+  sensitive files once people have approved them. Nothing else counts as asking: no review requests, no messages from
+  apps, no replies in a thread. The bot says how it went in the thread under each link.
 - Tokens are stored encrypted. The key (`TOKEN_KEY`) exists only on the server, so the database alone opens none.
 - A token is accepted only from the account that is signed in, and only if it opens the org's private repos.
 - Signing in asks GitHub for no access. It only says who someone is.
@@ -64,8 +66,8 @@ Automatic approval also needs `SLACK_BOT_TOKEN` (the bot from "Slack app setup" 
 private channel or `channels:history` for a public one, `chat:write` for its replies, and invited to the channel),
 `SLACK_CHANNEL` (the channel's id) and `SLACK_CHANNEL_NAME` (what the page calls it). It reads the channel once a
 minute, so `prwatch.py` can run next to it with the same app. `IGNORED_CHECKS` (names or patterns, separated by
-commas) are checks that may fail where the branch doesn't require them; the history says when one did. Run the site as
-one process, or it would look twice.
+commas) are checks that may fail where the branch doesn't require them, for everyone who hasn't set their own; the
+history says when one did. Run the site as one process, or it would look twice.
 
 ## Running tests
 

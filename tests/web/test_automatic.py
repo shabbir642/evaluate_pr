@@ -85,6 +85,9 @@ def ana(gh, member, channel):
     return on(member(1, "ana", repo("api"), repo("docs", "READ")))
 
 
+OK, HELD, SOON = "\u2705 ", "\u23f8\ufe0f ", "\u23f3 "         # how the bot's replies start
+
+
 def posts(b):
     return b.get("/api/automatic").json["posts"]
 
@@ -533,10 +536,217 @@ def test_what_changes_between_the_last_two_looks_is_not_merged(gh, member, chann
     assert gh.writes == [] and says in said(b)
 
 
+# --- everyone's own rules -------------------------------------------------------------
+
+STANDARD = dict(failing=[], files=100, lines=8000, unchecked=False, sensitive=False, skip=[])
+
+
+def own(b, **changes):
+    """Change some of this person's rules."""
+    r = b.send("POST", "/api/automatic/rules", {**b.get("/api/automatic").json["own"], **changes})
+    assert r.status_code == 200, r.json
+    return r.json
+
+
+def test_only_what_someone_changes_is_their_own(gh, ana, channel, monkeypatch):
+    monkeypatch.setenv("IGNORED_CHECKS", "budget, guard*")
+    page = ana.get("/api/automatic").json
+    assert page["own"] == page["default"] == {**STANDARD, "failing": ["budget", "guard*"]}
+    page = own(ana, lines=500, skip=[" DOCS ", "docs", ""])
+    assert page["own"] == {**page["default"], "lines": 500, "skip": ["docs"]}
+    assert db.row("SELECT rules FROM {s}.people") == ({"lines": 500, "skip": ["docs"]},)
+    monkeypatch.setenv("IGNORED_CHECKS", "lint")
+    ana.send("POST", "/api/token", {"token": gh.token("ghp_new", 1, "ana", [repo("api"), repo("docs")])})
+    assert ana.get("/api/automatic").json["own"] == {**STANDARD, "failing": ["lint"], "lines": 500, "skip": ["docs"]}
+    assert own(ana, **STANDARD)["own"] == STANDARD and db.row("SELECT rules FROM {s}.people") == ({"failing": []},)
+
+
+def test_the_rules_in_words(gh, ana, channel):
+    says = own(ana, failing=["lint*", "budget"], files=1, lines=12000, unchecked=True, sensitive=True, skip=["docs", "api"])["rules"]
+    assert says[1] == ("At least one check passed, or none ran at all, and none failed. "
+                       "These may fail where the branch doesn't require them: lint*, budget.")
+    assert says[3] == "It's at most 1 file and 12,000 lines." and "only merged, once people have approved it" in says[4]
+    assert says[6] == "It isn't in docs, api." and "none failed that the branch requires." in own(ana, failing=["*"])["rules"][1]
+
+
+@pytest.mark.parametrize("pr, rule, despite", [
+    (dict(checks=[("build", "passed", True), ("lint", "failed", False)]), dict(failing=["li*"]), "1 check failed: lint."),
+    (dict(checks=[("build", "passed", True), ("lint [js]", "failed", False)]), dict(failing=["lint [js]"]), "1 check failed: lint [js]."),
+    (dict(size=(2, 9000)), dict(lines=9000), "It's big: 2 files, 9,000 lines."),
+    (dict(checks=[]), dict(unchecked=True), "No checks ran on it."),
+    (dict(checks=[("build", "skipped", False)]), dict(unchecked=True), "No checks ran on it."),
+])
+def test_what_someone_lets_through(gh, member, channel, pr, rule, despite):
+    b = on(member(1, "ana", repo("api")), merge=True)
+    p = gh.pr("api", **pr)
+    channel.post("api/1")
+    channel.rounds(4)
+    assert gh.writes == [] and channel.said()[0].startswith(HELD)
+    own(b, **rule)                              # it is looked at again at once, and then in a minute
+    channel.rounds(3)
+    assert p.state == "MERGED" and channel.said()[1:] == [f"{OK}Approved in the name of Ana. Merged in the name of ana."]
+    assert [a["despite"] for a in b.get("/api/history").json["items"]] == [[despite], [despite]]
+
+
+@pytest.mark.parametrize("rule, says", [
+    (dict(files=1), "Not approved automatically. It's big: 2 files, 20 lines."), (dict(lines=19), "Not approved automatically. It's big: 2 files, 20 lines."),
+    (dict(failing=[]), "Not approved automatically. 1 check failed: budget."), (dict(skip=["Api"]), "Nobody has automatic approval on for api.")])
+def test_what_someone_keeps_out(gh, member, channel, monkeypatch, rule, says):
+    monkeypatch.setenv("IGNORED_CHECKS", "budget")
+    b = on(member(1, "ana", repo("api")), merge=True)
+    own(b, **rule)
+    p = gh.pr("api", size=(2, 20), checks=[("build", "passed", True), ("budget", "failed", False)])
+    channel.post("api/1")
+    channel.rounds(6)
+    assert gh.writes == [] and channel.said() == [HELD + says]
+    automatic._posts.clear()                    # as after a restart
+    automatic._reload()
+    channel.rounds(6)
+    assert len(channel.replies) == 1
+    own(b, **STANDARD | {"failing": ["budget"]})
+    channel.rounds(4)
+    assert p.state == "MERGED"
+
+
+@pytest.mark.parametrize("pr", [
+    dict(base="master"), dict(draft=True), dict(status="DIRTY"), dict(changes=["cy"]), dict(kind="Bot"), dict(association="NONE"),
+    dict(labels=["WIP"]), dict(size=(101, 20)), dict(checks=[("build", "failed", True), ("lint", "passed", False)]),
+    dict(checks=[("build", "running", False)]), dict(expected=["e2e"]), dict(hidden=["failed"]), dict(checks=[("lint", "failed", False)]),
+    dict(checks=[("docs", "skipped", False)], hidden=["failed"]), dict(files=["package.json"], approvals=[]), dict(files=["package.json"], approvals=[("ben", "v0")]),
+    dict(wrote=["cleo", "ana"], approvals=[])])
+def test_what_nobody_can_let_through(gh, member, channel, pr):
+    b = on(member(1, "ana", repo("api")), merge=True)
+    own(b, failing=["*"], lines=100000, unchecked=True, sensitive=True)
+    gh.pr("api", **{"approvals": [("ben", "v1")], **pr})
+    channel.post("api/1")
+    channel.rounds(8)
+    assert gh.writes == []
+
+
+def test_sensitive_files_are_merged_once_people_have_approved(gh, member, channel):
+    b = on(member(1, "ana", repo("api")), merge=True)
+    p = gh.pr("api", files=["package.json"], needed=2, approvals=[("ben", "v1")])
+    channel.post("api/1")
+    own(b, sensitive=True)
+    channel.rounds(6)
+    assert gh.writes == [] and channel.said() == [f"{HELD}Not approved automatically. It changes sensitive files: package.json."]
+    p.approvals.append(("cy", "v1"))
+    channel.rounds(8)
+    assert done(gh) == [("ana", "merge", 1, "v1")] and channel.said()[1:] == [f"{OK}Approved by Ben, Cy. Merged in the name of ana."]
+    assert b.get("/api/history").json["items"][0]["despite"] == ["It changes sensitive files: package.json."]
+
+
+@pytest.fixture
+def two(gh, member, channel):
+    """Ana goes by the defaults, Ben lets lint fail. Both have merging on."""
+    ana, ben = on(member(1, "ana", repo("api")), merge=True), on(member(2, "ben", repo("api")), merge=True)
+    own(ben, failing=["lint"])
+    return ana, ben
+
+
+RED = [("build", "passed", True), ("lint", "failed", False)]
+
+
+def test_everyone_goes_by_their_own_rules(gh, two, channel):
+    p = gh.pr("api", needed=2, checks=RED)
+    channel.post("api/1")
+    channel.rounds(8)
+    assert done(gh) == [("ben", "reviews", 1, "v1")]
+    assert channel.said() == [f"{OK}Approved in the name of Ben. It needs 1 more approval, and nobody else with automatic approval on can give one."]
+    p.approvals.append(("cy", "v1"))
+    channel.rounds(8)
+    assert done(gh)[1:] == [("ben", "merge", 1, "v1")]
+
+
+def test_different_rules_that_both_let_it_through(gh, two, channel):
+    p = gh.pr("api", needed=2)
+    channel.post("api/1")
+    channel.rounds(3)
+    assert sorted(done(gh)[:2]) == [("ana", "reviews", 1, "v1"), ("ben", "reviews", 1, "v1")] and p.state == "MERGED"
+
+
+def test_it_says_what_is_over_first(gh, two, channel):
+    p = gh.pr("api", checks=[("build", "running", True), ("lint", "failed", False)])
+    channel.post("api/1")
+    channel.rounds(2)
+    assert channel.said() == [f"{SOON}1 check is still running: build."]
+    p.checks[0] = ("build", "passed", True)
+    channel.rounds(2)
+    assert done(gh) == [("ben", "reviews", 1, "v1")]
+
+
+def test_nobody_can_merge_it_under_their_rules(gh, two, channel):
+    gh.pr("api", files=["package.json"], approvals=[("cy", "v1")])
+    channel.post("api/1")
+    channel.rounds(8)
+    assert gh.writes == [] and channel.said() == [f"{HELD}Approved by Cy. Not merged automatically. It changes sensitive files: package.json."]
+
+
+@pytest.mark.parametrize("approvals", [[], [("cy", "v1")]])
+@pytest.mark.parametrize("same", [False, True])
+def test_someone_whose_answer_is_missing(gh, two, channel, monkeypatch, approvals, same):
+    """GitHub doesn't answer one of them. What holds it back for them is known only when the other one has the same rules."""
+    if same:
+        own(two[1], failing=[])
+    silent = "ghp_ana" if same else "ghp_ben"             # Ana is asked first
+    gh.pr("api", checks=RED, approvals=approvals)
+    real = gh.request
+
+    def request(url, token=None, *args, **more):
+        if token == silent and "OnePR" in str(args):
+            raise prs.ApiError(502, "down")
+        return real(url, token, *args, **more)
+    monkeypatch.setattr(prs.github, "request", request)
+    channel.post("api/1")
+    channel.rounds(3)
+    assert gh.writes == [] and bool(channel.replies) == same and (same or said(two[0]) == automatic._AGAIN)
+    monkeypatch.setattr(prs.github, "request", real)
+    channel.rounds(3)
+    assert bool(gh.writes) != same
+
+
+def test_a_repo_is_left_out_however_the_link_spells_it(gh, ana, channel):
+    own(ana, skip=["api"])
+    channel.post("API/1")
+    channel.rounds(2)
+    assert channel.said() == [f"{HELD}Nobody has automatic approval on for API."] and gh.asked("OnePR") == 0
+
+
+def test_when_nobody_merges_it_is_done_with_the_last_approval(gh, ana, channel):
+    gh.pr("api")
+    channel.post("api/1")
+    channel.rounds(4)
+    asked = gh.asked("OnePR")
+    channel.rounds(10)
+    assert said(ana) == "Approved in the name of Ana." and gh.asked("OnePR") == asked
+
+
+def test_github_is_asked_once_for_people_with_the_same_rules(gh, member, channel):
+    for i, who in enumerate(("ana", "ben", "cy"), 1):
+        on(member(i, who, repo("api")), merge=True)
+    gh.pr("api", checks=RED)
+    channel.post("api/1")
+    channel.rounds()
+    assert gh.asked("OnePR") == 1
+
+
+@pytest.mark.parametrize("change, says", [
+    (dict(skip=["docs", "nowhere"]), "You can't see a repo called nowhere."), (dict(files=0), "1 to 100 files"), (dict(files=101), "1 to 100 files"),
+    (dict(lines=0), "1 to 100,000 lines"), (dict(lines=100001), "1 to 100,000 lines"), (dict(failing=["x" * 101]), "too long"),
+    (dict(failing=[f"c{i}" for i in range(51)]), "too many")])
+def test_rules_that_make_no_sense(gh, ana, channel, change, says):
+    r = ana.send("POST", "/api/automatic/rules", {**STANDARD, **change})
+    assert r.status_code == 422 and says in r.json["message"] and ana.get("/api/automatic").json["own"] == STANDARD
+
+
+@pytest.mark.parametrize("body", [
+    None, [], {}, {"files": 5}, {**STANDARD, "files": "5"}, {**STANDARD, "files": True}, {**STANDARD, "files": 1.5}, {**STANDARD, "unchecked": 1},
+    {**STANDARD, "skip": "api"}, {**STANDARD, "failing": [1]}, {**STANDARD, "more": 1}])
+def test_rules_that_are_incomplete(gh, ana, channel, body):
+    assert ana.send("POST", "/api/automatic/rules", body).status_code == 400
+
+
 # --- replying in Slack ----------------------------------------------------------------
-
-OK, HELD, SOON = "\u2705 ", "\u23f8\ufe0f ", "\u23f3 "
-
 
 def test_it_replies_in_the_thread_under_the_link(gh, ana, channel):
     gh.pr("api", needed=2)

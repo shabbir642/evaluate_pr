@@ -82,6 +82,30 @@
     <h1 id="auto-title">Automatic approval</h1>
     <p class="lede">When someone posts a PR link in <span class="channel">Slack</span>, it's approved in your name without a click, if all of this is true:</p>
     <ul class="rules" id="auto-rules"></ul>
+    <details class="own" id="auto-own">
+      <summary>Change these rules for yourself</summary>
+      <form id="rules-form" method="post" action="/api/automatic/rules" novalidate>
+        <label for="rule-failing">Checks that may fail</label>
+        <input id="rule-failing" type="text" placeholder="None" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="rule-failing-note">
+        <p id="rule-failing-note">Only where the branch doesn't require them. Write the names as GitHub shows them, with commas between. A * stands for anything: lint* is every check that starts with lint.</p>
+        <label for="rule-skip">Repos to leave out</label>
+        <input id="rule-skip" type="text" placeholder="None" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="rule-skip-note">
+        <p id="rule-skip-note">Nothing is approved or merged in your name there. Separate names with commas.</p>
+        <fieldset>
+          <legend>Biggest PR</legend>
+          <label><input id="rule-files" type="number" min="1" max="100" inputmode="numeric"> files</label>
+          <label><input id="rule-lines" type="number" min="1" max="100000" inputmode="numeric"> lines</label>
+        </fieldset>
+        <label class="tick"><input id="rule-unchecked" type="checkbox"> Also approve PRs on which no checks ran</label>
+        <label class="tick"><input id="rule-sensitive" type="checkbox"> Also merge PRs that change sensitive files, once people have approved them with a click</label>
+        <p class="problem" id="rules-problem" role="alert"></p>
+        <div class="choices">
+          <button type="submit" class="button">Save</button>
+          <button type="button" class="link" id="rules-default">Back to the defaults</button>
+          <span id="rules-saved" role="status"></span>
+        </div>
+      </form>
+    </details>
     <div class="switches">
       <label class="switch"><input type="checkbox" role="switch" id="auto-on"> Approve for me</label>
       <label class="switch"><input type="checkbox" role="switch" id="auto-merge" disabled> Merge for me too, once it has all its approvals</label>

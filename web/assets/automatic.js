@@ -45,15 +45,67 @@ $("#auto-keep").addEventListener("click", () => choose(true));
 $("#auto-stop").addEventListener("click", () => choose(false));
 window.addEventListener("hashchange", drawNote);
 
+/* --- someone's own rules ------------------------------------------------------------ */
+
+const form = $("#rules-form");
+const names = (text) => text.split(",").map((name) => name.trim()).filter(Boolean);
+let standard = null;               // the rules of whoever has changed nothing
+let edited = false;                // something in the form isn't saved yet
+
+function drawRules(own, byDefault) {
+  standard = byDefault;
+  $("#rules-default").hidden = JSON.stringify(own) === JSON.stringify(byDefault);
+  if (edited) return;
+  $("#rule-failing").value = own.failing.join(", ");
+  $("#rule-skip").value = own.skip.join(", ");
+  for (const name of ["files", "lines"]) $(`#rule-${name}`).value = own[name];
+  for (const name of ["unchecked", "sensitive"]) $(`#rule-${name}`).checked = own[name];
+}
+
+async function saveRules(rules) {
+  const button = $("#rules-form .button");
+  button.disabled = true;
+  $("#rules-problem").textContent = "";
+  $("#rules-saved").textContent = "";
+  try {
+    const page = await api("/api/automatic/rules", "POST", rules);
+    edited = false;
+    draw(page);
+    $("#rules-saved").textContent = "Saved. It counts from now on, also for PRs that are posted already.";
+  } catch (error) {
+    $("#rules-problem").textContent = error.message;
+  }
+  button.disabled = false;
+}
+
+form.addEventListener("input", () => {
+  edited = true;
+  $("#rules-saved").textContent = "";
+});
+form.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const number = (name) => parseInt($(`#rule-${name}`).value, 10) || 0;
+  saveRules({
+    failing: names($("#rule-failing").value), skip: names($("#rule-skip").value),
+    files: number("files"), lines: number("lines"),
+    unchecked: $("#rule-unchecked").checked, sensitive: $("#rule-sensitive").checked,
+  });
+});
+$("#rules-default").addEventListener("click", async () => {
+  await saveRules(standard);
+  $("#auto-own summary").focus();
+});
+
 /* --- the page ---------------------------------------------------------------------- */
 
-function draw({ on, merge, chosen, problem, rules, posts }) {
+function draw({ on, merge, chosen, problem, rules, own, default: byDefault, posts }) {
   Object.assign(mine, { on, merge, chosen });
   drawNote();
   $("#auto-title").textContent = title();
   $("#auto-problem").textContent = problem && `${problem} Nothing is approved automatically until that works.`;
   $("#auto-problem").hidden = !problem;
   $("#auto-rules").replaceChildren(...rules.map((text) => el("li", { textContent: text })));
+  drawRules(own, byDefault);
   $("#auto-on").checked = on;
   $("#auto-merge").checked = merge;
   $("#auto-merge").disabled = !on;

@@ -53,6 +53,8 @@ _DDL = [
                              ADD COLUMN IF NOT EXISTS merge_since timestamptz""",
     # When they last said what they want of that. Null: not yet, so it is on by default, and the page tells them.
     "ALTER TABLE {s}.people ADD COLUMN IF NOT EXISTS chose_at timestamptz",
+    # What they have changed about the rules for themselves: see automatic.Rules. The rest is as for everyone.
+    "ALTER TABLE {s}.people ADD COLUMN IF NOT EXISTS rules jsonb NOT NULL DEFAULT '{{}}'",
     # Whoever had added a token before it was on by default. In all others, one of the two is set.
     """UPDATE {s}.people SET approve_since = now(), merge_since = now()
        WHERE approve_since IS NULL AND chose_at IS NULL""",
