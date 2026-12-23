@@ -8,11 +8,16 @@
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="/assets/bricolage-grotesque.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/assets/app.css">
-<script src="/assets/app.js" defer></script>
+<script type="module" src="/assets/app.js"></script>
 </head>
 <body>
 <header class="bar">
-  <span class="brand">Evaluate PR</span>
+  <a class="brand" href="#prs">Evaluate PR</a>
+  <nav class="pages" aria-label="Pages" hidden>
+    <a href="#prs">PRs</a>
+    <a href="#repos">Repos</a>
+    <a href="#history">History</a>
+  </nav>
   <span class="account">
     <img class="avatar" alt="" width="28" height="28" hidden>
     <span class="login"></span>
@@ -22,6 +27,7 @@
 
 <main class="page">
   <p class="notice" id="notice" role="alert" hidden></p>
+  <p class="notice soft" id="expiring" hidden><span></span> <button type="button" class="link">Replace it</button></p>
 
   <section id="connect" aria-labelledby="connect-title" hidden>
     <h1 id="connect-title">Add your GitHub token</h1>
@@ -46,11 +52,32 @@
     <button type="button" class="link" id="keep" hidden>Keep the current token</button>
   </section>
 
-  <div id="home" class="home" hidden>
+  <section data-page="prs" id="page-prs" aria-labelledby="prs-title" hidden>
+    <h1 id="prs-title">Looking for open PRs</h1>
+    <div class="tools">
+      <div class="toggle" id="pr-filter" role="group" aria-label="Which PRs to show">
+        <button type="button" data-show="waiting" aria-pressed="true">Waiting for you</button>
+        <button type="button" data-show="yours" aria-pressed="false">Yours</button>
+        <button type="button" data-show="all" aria-pressed="false">All</button>
+      </div>
+      <input id="find-pr" type="search" placeholder="Find by title, repo, branch or person" aria-label="Find a PR" autocomplete="off">
+    </div>
+    <ul class="prs" id="pr-list"></ul>
+    <p class="empty" id="pr-empty" hidden></p>
+    <p class="aside"><span id="pr-checked"></span> <button type="button" class="link" id="pr-refresh">Check again</button></p>
+  </section>
+
+  <section data-page="history" aria-labelledby="history-title" hidden>
+    <h1 id="history-title">Approved and merged here</h1>
+    <ul class="history" id="history-list"></ul>
+    <p class="empty" id="history-empty" hidden>Approvals and merges made on this site show up here, with who made them.</p>
+  </section>
+
+  <div data-page="repos" class="home" hidden>
     <section aria-labelledby="repos-title">
       <h1 id="repos-title">Checking your repos</h1>
       <div class="tools">
-        <div class="toggle" role="group" aria-label="Which repos to show">
+        <div class="toggle" id="repo-filter" role="group" aria-label="Which repos to show">
           <button type="button" data-show="approve" aria-pressed="true">Can approve</button>
           <button type="button" data-show="all" aria-pressed="false">All</button>
         </div>

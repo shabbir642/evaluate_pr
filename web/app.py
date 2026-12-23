@@ -3,15 +3,18 @@ import collections
 import logging
 import mimetypes
 import os
+import re
 import threading
 import time
 
 from flask import Flask, g, jsonify, redirect, request, send_from_directory
 
-from . import crypto, db, people, signin
+from . import crypto, db, people, prs, signin
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 log = logging.getLogger("evaluate-pr")
+log.setLevel(logging.INFO)
+log.addHandler(logging.StreamHandler())
 mimetypes.add_type("font/woff2", ".woff2")
 
 
@@ -39,6 +42,9 @@ class Attempts:
 
 def _iso(value):
     return value.isoformat() if value else None
+
+
+REPO = re.compile(r"[A-Za-z0-9._-]{1,100}")
 
 
 def _error(status, message):
@@ -91,7 +97,9 @@ def create_app():
 
     @app.get("/assets/<name>")
     def asset(name):
-        return send_from_directory(os.path.join(HERE, "assets"), name, max_age=300)
+        # The font never changes; the rest is checked for a newer version on every visit.
+        return send_from_directory(os.path.join(HERE, "assets"), name,
+                                   max_age=31536000 if name.endswith(".woff2") else None)
 
     @app.get("/healthz")
     def healthz():
@@ -159,17 +167,47 @@ def create_app():
         if not token_tries.allow(g.me["id"]):
             return _error(429, "That's a lot of tries. Wait ten minutes and try again.")
         people.add_token(g.me, token)
+        prs.forget(g.me["id"])
         return me()
 
     @app.delete("/api/token")
     def remove_token():
         people.remove_token(g.me)
+        prs.forget(g.me["id"])
         return me()
 
     @app.get("/api/repos")
     def repos():
         got = people.repos(g.me, refresh=request.args.get("refresh") == "1")
         return jsonify(**{**got, "checkedAt": _iso(got["checkedAt"])})
+
+    @app.get("/api/prs")
+    def pr_list():
+        got = prs.listing(g.me, refresh=request.args.get("refresh") == "1")
+        return jsonify(**{**got, "at": _iso(got["at"])})
+
+    @app.get("/api/prs/<repo>/<int:number>")
+    def pr_details(repo, number):
+        if not REPO.fullmatch(repo):
+            return _error(404, "There is no such repo.")
+        return jsonify(prs.details(g.me, repo, number))
+
+    @app.post("/api/prs/<repo>/<int:number>/<any(approve, merge):kind>")
+    def pr_act(kind, repo, number):
+        body = request.get_json(silent=True)
+        head, seen = (body.get("head"), body.get("seen")) if isinstance(body, dict) else (None, None)
+        if not (REPO.fullmatch(repo) and isinstance(head, str) and isinstance(seen, list)
+                and all(isinstance(s, str) for s in seen)):
+            return _error(400, "That request was incomplete. Reload the page and try again.")
+        return jsonify(prs.act(g.me, kind, repo, number, head, seen))
+
+    @app.errorhandler(prs.Changed)
+    def changed(e):
+        return jsonify(message=str(e), pr=e.pr), 409
+
+    @app.get("/api/history")
+    def history():
+        return jsonify(items=[{**a, "at": _iso(a["at"])} for a in prs.history(g.me)])
 
     return app
 

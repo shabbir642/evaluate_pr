@@ -34,8 +34,15 @@ prboard/
 ## Hosted dashboard
 
 `web/` runs at https://evaluate-pr.vmock.fun. People sign in with GitHub, add their own classic token (`repo`
-scope), and see which of the org's repos they can approve in.
+scope), and see the org's open PRs that wait for an approval they can give. They approve and merge there in their own
+name, and only where GitHub lets them.
 
+- Approving or merging reads the PR again first. It stops if there is a newer commit than the one on the page, or a
+  warning (a failed check, a sensitive file, a big diff) that the person hasn't seen.
+- Merges are merge commits. The dashboard never goes around a branch rule, not even for admins.
+- People may approve their own code when another account raised the PR. The list and the history show it.
+- The history (table `actions`) keeps who approved or merged what, and the warnings they went ahead with. People see
+  only the repos their own token can open.
 - Tokens are stored encrypted. The key (`TOKEN_KEY`) exists only on the server, so the database alone opens none.
 - A token is accepted only from the account that is signed in, and only if it opens the org's private repos.
 - Signing in asks GitHub for no access. It only says who someone is.

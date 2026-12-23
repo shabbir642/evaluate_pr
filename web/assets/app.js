@@ -1,49 +1,17 @@
-"use strict";
+/* The page around everything: who is signed in, their token, the repos, the history, and which of them is shown. */
+import { $, ago, api, day, el, link, say, toggle } from "./common.js";
+import { forgetPrs, loadPrs, openFromAddress } from "./prs.js";
 
-const $ = (selector) => document.querySelector(selector);
 const ACCESS = { ADMIN: "Admin", MAINTAIN: "Maintain", WRITE: "Write", TRIAGE: "Triage", READ: "Read" };
 const state = { me: null, repos: null, show: "approve" };
 
-async function api(path, method = "GET", body) {
-  let response;
-  try {
-    response = await fetch(path, {
-      method,
-      headers: body ? { "Content-Type": "application/json" } : {},
-      body: body && JSON.stringify(body),
-    });
-  } catch {
-    throw new Error("Can't reach the server. Check your connection and try again.");
-  }
-  if (response.status === 401) {          // signed out meanwhile: the server shows the sign-in page
-    location.reload();
-    return new Promise(() => {});
-  }
-  const data = response.status === 204 ? null : await response.json().catch(() => null);
-  if (!response.ok) throw new Error((data && data.message) || "Something went wrong. Try again.");
-  return data;
-}
+/* --- the token -------------------------------------------------------------------- */
 
-function say(text) {
-  $("#notice").textContent = text || "";
-  $("#notice").hidden = !text;
-}
-
-const day = (iso) => new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
-
-function ago(iso) {
-  const minutes = Math.round((Date.now() - new Date(iso)) / 60000);
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes} min ago`;
-  const hours = Math.round(minutes / 60);
-  return hours < 24 ? `${hours} h ago` : day(iso);
-}
-
-/* --- the token ------------------------------------------------------------------ */
+const daysLeft = (iso) => Math.floor((new Date(iso) - Date.now()) / 86400000);
 
 function expiryText(iso) {
   if (!iso) return ["No expiry date", false];
-  const days = Math.floor((new Date(iso) - Date.now()) / 86400000);
+  const days = daysLeft(iso);
   if (days < 0) return [`Expired on ${day(iso)}`, true];
   const left = days === 0 ? "less than a day" : days === 1 ? "1 day" : `${days} days`;
   return [`Expires on ${day(iso)}, in ${left}`, days < 14];
@@ -56,15 +24,25 @@ function showToken(token) {
   $(".expiry").classList.toggle("soon", soon);
   $(".confirm").hidden = true;
   $(".actions").hidden = false;
+  $("#expiring").hidden = !token.expiresAt || daysLeft(token.expiresAt) >= 7;
+  $("#expiring span").textContent = `Your GitHub token stops working on ${token.expiresAt && day(token.expiresAt)}.`;
 }
 
 function showConnect(canKeep) {
-  $("#home").hidden = true;
+  for (const page of document.querySelectorAll("[data-page]")) page.hidden = true;
+  $("#expiring").hidden = true;
   $("#connect").hidden = false;
   $("#keep").hidden = !canKeep;
   $("#token").value = "";
   $("#token-problem").textContent = "";
   $("#token").focus({ preventScroll: true });
+}
+
+function tokenChanged(me) {
+  state.me = me;
+  state.repos = null;
+  forgetPrs();
+  render();
 }
 
 $("#token-form").addEventListener("submit", async (event) => {
@@ -74,10 +52,9 @@ $("#token-form").addEventListener("submit", async (event) => {
   button.disabled = true;
   button.textContent = "Checking with GitHub";
   try {
-    state.me = await api("/api/token", "POST", { token: $("#token").value });
+    const me = await api("/api/token", "POST", { token: $("#token").value });
     $("#token").value = "";
-    state.repos = null;
-    render();
+    tokenChanged(me);
   } catch (error) {
     $("#token-problem").textContent = error.message;
     $("#token").focus();
@@ -88,6 +65,7 @@ $("#token-form").addEventListener("submit", async (event) => {
 });
 
 $("#replace").addEventListener("click", () => showConnect(true));
+$("#expiring button").addEventListener("click", () => showConnect(true));
 $("#keep").addEventListener("click", () => render());
 $("#remove").addEventListener("click", () => {
   $(".confirm").hidden = false;
@@ -100,28 +78,19 @@ $("#remove-no").addEventListener("click", () => {
 });
 $("#remove-yes").addEventListener("click", async () => {
   try {
-    state.me = await api("/api/token", "DELETE");
-    state.repos = null;
-    render();
+    tokenChanged(await api("/api/token", "DELETE"));
   } catch (error) {
     say(error.message);
   }
 });
 
-/* --- repos ---------------------------------------------------------------------- */
+/* --- repos ------------------------------------------------------------------------ */
 
 function repoRow(repo) {
-  const item = document.createElement("li");
-  const link = document.createElement("a");
-  link.href = `https://github.com/${encodeURIComponent(state.repos.org)}/${encodeURIComponent(repo.name)}/pulls`;
-  link.target = "_blank";
-  link.rel = "noopener";
-  link.textContent = repo.name;
-  const access = document.createElement("span");
-  access.className = repo.canApprove ? "access can" : "access";
-  access.textContent = (ACCESS[repo.permission] || repo.permission) + (repo.archived ? ", archived" : "");
-  item.append(link, access);
-  return item;
+  return el("li", {},
+    link(`https://github.com/${encodeURIComponent(state.repos.org)}/${encodeURIComponent(repo.name)}/pulls`, repo.name),
+    el("span", { className: repo.canApprove ? "access can" : "access",
+      textContent: (ACCESS[repo.permission] || repo.permission) + (repo.archived ? ", archived" : "") }));
 }
 
 function drawRepos() {
@@ -162,18 +131,51 @@ async function loadRepos(refresh) {
 }
 
 $("#refresh").addEventListener("click", () => loadRepos(true));
-$("#find").addEventListener("input", drawRepos);
-for (const button of document.querySelectorAll(".toggle button")) {
-  button.addEventListener("click", () => {
-    state.show = button.dataset.show;
-    for (const other of document.querySelectorAll(".toggle button")) {
-      other.setAttribute("aria-pressed", String(other === button));
-    }
-    if (state.repos) drawRepos();
-  });
+$("#find").addEventListener("input", () => state.repos && drawRepos());
+toggle($("#repo-filter"), (show) => {
+  state.show = show;
+  if (state.repos) drawRepos();
+});
+
+/* --- history ---------------------------------------------------------------------- */
+
+async function loadHistory() {
+  try {
+    const { items } = await api("/api/history");
+    say("");
+    $("#history-list").replaceChildren(...items.map((item) => el("li", {},
+      el("p", {}, el("b", { textContent: item.name }), item.kind === "merge" ? " merged " : " approved ", link(item.url, item.title)),
+      el("p", { className: "quiet" }, `${item.repo} #${item.number} into ${item.base}, ${ago(item.at)}`),
+      item.ownCode && el("p", { className: "soon", textContent: item.kind === "merge" ? "Their own code." : "They approved their own code." }),
+      item.despite.length > 0 && el("p", { className: "quiet", textContent: `Went ahead although: ${item.despite.join(" ")}` }))));
+    $("#history-empty").hidden = items.length > 0;
+  } catch (error) {
+    say(error.message);
+  }
 }
 
-/* --- the page --------------------------------------------------------------------- */
+/* --- which page ------------------------------------------------------------------- */
+
+const OPEN = {
+  prs: () => loadPrs(),
+  repos: () => (state.repos ? drawRepos() : loadRepos(false)),
+  history: loadHistory,
+};
+
+function route() {
+  const { token } = state.me;
+  if (!token || token.problem) return;
+  const [wanted, repo, number] = location.hash.slice(1).split("/");
+  const page = OPEN[wanted] ? wanted : "prs";
+  $("#connect").hidden = true;
+  for (const section of document.querySelectorAll("[data-page]")) section.hidden = section.dataset.page !== page;
+  for (const item of document.querySelectorAll(".pages a")) {
+    if (item.hash === `#${page}`) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
+  }
+  OPEN[page]();
+  if (page === "prs" && /^[\w.-]+$/.test(repo || "") && /^\d+$/.test(number || "")) openFromAddress(`${repo}/${number}`);
+}
 
 function render() {
   const { me } = state;
@@ -182,18 +184,18 @@ function render() {
     $(".avatar").src = me.avatar;
     $(".avatar").hidden = false;
   }
+  const ready = me.token && !me.token.problem;
+  $(".pages").hidden = !ready;
   say(me.token && me.token.problem);
-  if (!me.token || me.token.problem) {
+  if (!ready) {
     showConnect(false);
     return;
   }
-  $("#connect").hidden = true;
-  $("#home").hidden = false;
   showToken(me.token);
-  if (state.repos) drawRepos();
-  else loadRepos(false);
+  route();
 }
 
+window.addEventListener("hashchange", route);
 $("#signout").addEventListener("click", async () => {
   try {
     await api("/auth/signout", "POST");

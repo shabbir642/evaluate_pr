@@ -36,6 +36,16 @@ _DDL = [
          github_id bigint NOT NULL REFERENCES {s}.people ON DELETE CASCADE,
          repo text NOT NULL, permission text NOT NULL, archived boolean NOT NULL,
          PRIMARY KEY (github_id, repo))""",
+    # Approvals and merges made here. Not tied to people: removing a token must not rewrite history.
+    # done: GitHub confirmed it. despite: the warnings the person saw and went ahead with.
+    """CREATE TABLE IF NOT EXISTS {s}.actions (
+         id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+         github_id bigint NOT NULL, login text NOT NULL, name text NOT NULL,
+         kind text NOT NULL CHECK (kind IN ('approve', 'merge')),
+         repo text NOT NULL, number integer NOT NULL, title text NOT NULL,
+         base text NOT NULL, sha text NOT NULL,
+         own_code boolean NOT NULL, despite text[] NOT NULL,
+         at timestamptz NOT NULL DEFAULT now(), done boolean NOT NULL DEFAULT false)""",
 ]
 
 

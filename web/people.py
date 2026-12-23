@@ -98,6 +98,11 @@ def mark_problem(github_id, text):
     return text
 
 
+def token_rejected(github_id):
+    return mark_problem(github_id, "GitHub no longer accepts your token. It may have expired or been deleted. "
+                                   "Add a new one.")
+
+
 def repos(me, refresh=False):
     """
     {repos, checkedAt, stale} for the person's token, asked again from GitHub when
@@ -114,8 +119,7 @@ def repos(me, refresh=False):
             at = _now()
         except ApiError as e:
             if e.status == 401:
-                raise Refused(mark_problem(me["id"], "GitHub no longer accepts your token. It may have "
-                                                     "expired or been deleted. Add a new one."))
+                raise Refused(token_rejected(me["id"]))
             stale = True
     got = db.rows("SELECT repo, permission, archived FROM {s}.repo_rights WHERE github_id = %s ORDER BY lower(repo)",
                   (me["id"],))

@@ -1,0 +1,477 @@
+"""Open PRs as one person sees them, and approving and merging them in that person's name."""
+import collections
+import contextlib
+import datetime
+import logging
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import prboard
+
+from . import db, github, people
+from .github import ApiError
+from .people import Refused
+
+log = logging.getLogger("evaluate-pr")
+
+DAYS = 14
+# GitHub takes over 10 s for two weeks of PRs in one go and 5 s this way: a light list in pieces (days ago), all at
+# the same time, then approval and checks for a few PRs per request.
+_SPANS = ((1, 0), (2, 1), (4, 2), (7, 4), (9, 7), (11, 9), (DAYS, 11))
+_GROUP = 5
+_SETTLED = 300             # seconds approval and checks are used again while nothing on the PR changes
+_QUIET = 600               # not for PRs touched this recently: their checks may only be starting
+FRESH = 45                 # seconds before a list is fetched again
+_KEEP = 3600               # seconds an unused list stays in memory
+_APPROVERS_AGE = 600
+
+_queries = ThreadPoolExecutor(30, thread_name_prefix="github")
+_lock = threading.Lock()
+_lists = {}                # github id -> _List
+_approvers = {}            # (github id, repo) -> (when, people)
+_acting = set()            # (github id, repo, number) being approved or merged right now
+
+UNCLEAR = "GitHub didn't answer, so it may or may not have gone through. Check the PR on GitHub before trying again."
+
+
+class Changed(Exception):
+    """The PR is not what the person was looking at. Carries it as it is now."""
+
+    def __init__(self, message, pr):
+        super().__init__(message)
+        self.pr = pr
+
+
+# --- reading GitHub's descriptions --------------------------------------------------------
+
+def _person(node):
+    login = (node or {}).get("login") or "ghost"
+    return {"login": login, "name": (node or {}).get("name") or login}
+
+
+def _code_by(node):
+    """Who wrote it: the owner of the fork it comes from, else the account that raised it."""
+    owner = node.get("headRepositoryOwner")
+    return _person(owner if owner and owner["login"] != github.org() else node["author"])
+
+
+def _labels(node):
+    return [label["name"].lower() for label in node["labels"]["nodes"]]
+
+
+def _approved_by(login, node):
+    """'latest', 'older' or None: which version of the PR `login` has approved."""
+    for r in node["latestOpinionatedReviews"]["nodes"]:
+        if (r["author"] or {}).get("login") == login and r["state"] == "APPROVED":
+            return "latest" if (r["commit"] or {}).get("oid") == node["headRefOid"] else "older"
+    return None
+
+
+def _rollup(node):
+    commits = node["commits"]["nodes"]
+    return (commits[0]["commit"]["statusCheckRollup"] if commits else None) or {}
+
+
+_ROLLUP = {"SUCCESS": "passed", "FAILURE": "failed", "ERROR": "failed", "PENDING": "running", "EXPECTED": "running"}
+
+
+def _checks_state(node):
+    return _ROLLUP.get(_rollup(node).get("state"), "none")
+
+
+_DECISION = {"APPROVED": "approved", "CHANGES_REQUESTED": "changes", "REVIEW_REQUIRED": "needed"}
+
+
+def _approval(node):
+    return _DECISION.get(node["reviewDecision"], "not needed")
+
+
+def _on_hold(labels):
+    rules = [r for r in prboard.gate_rules_for(prboard.DEFAULT_CONFIG) if r.get("action") == "skip"]
+    return bool(prboard.apply_gate_rules(rules, collections.defaultdict(str, labels=labels))[1])
+
+
+def _row(me, node):
+    """One line of the list."""
+    login, by, author = me["login"], _code_by(node), _person(node["author"])
+    can_approve = node["repository"]["viewerPermission"] in github.CAN_APPROVE
+    asked = any((r["requestedReviewer"] or {}).get("login") == login for r in node["reviewRequests"]["nodes"])
+    approval = _approval(node)
+    yours = login in (by["login"], author["login"])
+    you_approved = _approved_by(login, node)
+    return {
+        "repo": node["repository"]["name"], "number": node["number"], "title": node["title"], "url": node["url"],
+        "base": node["baseRefName"], "by": by, "draft": node["isDraft"],
+        "createdAt": node["createdAt"], "updatedAt": node["updatedAt"],
+        "checks": _checks_state(node), "approval": approval,
+        "selfApproved": bool(_approved_by(by["login"], node)), "yours": yours, "asked": asked,
+        "waiting": (can_approve and not yours and not node["isDraft"] and you_approved != "latest"
+                    and (asked or approval == "needed") and not _on_hold(_labels(node))),
+    }
+
+
+# --- the list -----------------------------------------------------------------------------
+
+class _List:
+    def __init__(self):
+        self.rows, self.at, self.used, self.stale = None, 0.0, time.time(), False
+        self.acted = 0.0            # when the person last approved or merged something here
+        self.slow = {}              # PR id -> (its updatedAt, when asked, its slow parts)
+        self.loading = None         # threading.Event while a fetch runs
+        self.refused = None
+
+
+def _twice(call, *args):
+    """GitHub drops a request now and then; one more try usually works. Not when it says no or asks us to slow down."""
+    try:
+        return call(*args)
+    except ApiError as e:
+        if e.status in (401, 403, 429):
+            raise
+        return call(*args)
+
+
+def _settled(node, kept, now):
+    updated, asked, parts = kept
+    return (updated == node["updatedAt"] and now - asked < _SETTLED and _checks_state(parts) != "running"
+            and now - datetime.datetime.fromisoformat(updated).timestamp() > _QUIET)
+
+
+def _add_slow_parts(token, entry, nodes):
+    now = time.time()
+    slow = {i: entry.slow[i] for i, n in nodes.items() if i in entry.slow and _settled(n, entry.slow[i], now)}
+    missing = [i for i in nodes if i not in slow]
+    groups = [missing[i:i + _GROUP] for i in range(0, len(missing), _GROUP)]
+    for found in _queries.map(lambda ids: _twice(github.slow_parts, token, ids), groups):
+        slow.update({i: (nodes[i]["updatedAt"], now, parts) for i, parts in found.items()})
+    entry.slow = slow
+    return [{**n, **slow[i][2]} for i, n in nodes.items() if i in slow], len(missing)
+
+
+def _fetch(me, token, entry):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    began = time.time()
+    try:
+        parts = _queries.map(lambda s: _twice(github.open_prs, token, now - datetime.timedelta(days=s[0]),
+                                              now - datetime.timedelta(days=s[1])), _SPANS)
+        # GitHub's search can still find a PR for a moment after it was merged.
+        found = {n["id"]: n for part in parts for n in part if n["state"] == "OPEN"}
+        nodes, asked = _add_slow_parts(token, entry, found)
+        rows = sorted((_row(me, n) for n in nodes), key=lambda r: r["updatedAt"], reverse=True)
+        with _lock:
+            if entry.acted < began:         # else this is from before what they just did; the next look fetches again
+                entry.rows, entry.at = rows, time.time()
+        entry.stale, entry.refused = False, None
+        log.info("list: %d PRs, %d looked at closely, %.1f s", len(nodes), asked, time.time() - began)
+    except ApiError as e:
+        entry.stale = True
+        entry.refused = people.token_rejected(me["id"]) if e.status == 401 else None
+    except Exception:
+        entry.stale = True
+        log.exception("list")
+    finally:
+        done, entry.loading = entry.loading, None
+        done.set()
+
+
+def listing(me, refresh=False):
+    """
+    {prs, at, loading, stale}: the org's open PRs of the last DAYS days that this
+    person's token can see. The first call waits for GitHub; later ones answer at
+    once with the last list, and fetch a new one behind it when it is FRESH seconds old.
+    """
+    token = people.token_of(me["id"])
+    now = time.time()
+    with _lock:
+        for key in [k for k, e in _lists.items() if now - e.used > _KEEP and not e.loading]:
+            del _lists[key]
+        entry = _lists.setdefault(me["id"], _List())
+        entry.used = now
+        if not entry.loading and (refresh or now - entry.at > FRESH):
+            entry.loading = threading.Event()
+            threading.Thread(target=_fetch, args=(me, token, entry), daemon=True).start()
+        loading = entry.loading
+    if entry.rows is None and loading:
+        loading.wait(45)
+    if entry.refused:
+        raise Refused(entry.refused)
+    if entry.rows is None:
+        raise Refused(people.BUSY)
+    return {"prs": entry.rows, "at": datetime.datetime.fromtimestamp(entry.at, datetime.timezone.utc),
+            "loading": entry.loading is not None, "stale": entry.stale, "days": DAYS}
+
+
+def forget(github_id):
+    """After a token is added, replaced or removed: nothing read with the old one may be shown."""
+    with _lock:
+        _lists.pop(github_id, None)
+        for key in [k for k in _approvers if k[0] == github_id]:
+            del _approvers[key]
+
+
+def _acted(me, kind, repo, number):
+    """Bring the kept list in line with what was just done; the next look fetches a new one."""
+    with _lock:
+        entry = _lists.get(me["id"])
+        if not entry or entry.rows is None:
+            return
+        entry.at, entry.acted = 0.0, time.time()
+        if kind == "merge":
+            entry.rows = [r for r in entry.rows if (r["repo"], r["number"]) != (repo, number)]
+        else:
+            entry.rows = [{**r, "waiting": False} if (r["repo"], r["number"]) == (repo, number) else r
+                          for r in entry.rows]
+
+
+# --- one PR -------------------------------------------------------------------------------
+
+def _names(items, limit=3):
+    return prboard._names(items, limit)
+
+
+def _count(n, one, many=None):
+    return f"{n:,} {one if n == 1 else many or one + 's'}"
+
+
+def _checks(node):
+    """{failed, running: [{name, url, required}], passed: count}"""
+    out = {"failed": [], "running": [], "passed": 0}
+    for c in (_rollup(node).get("contexts") or {}).get("nodes") or []:
+        if c["__typename"] == "CheckRun":
+            name, url = c["name"], c["detailsUrl"] or ""
+            if c["status"] != "COMPLETED":
+                state = "running"
+            else:
+                state = "passed" if c["conclusion"] in ("SUCCESS", "NEUTRAL", "SKIPPED") else "failed"
+        else:
+            name, url = c["context"], c["targetUrl"] or ""
+            state = _ROLLUP.get(c["state"], "failed")
+        if state == "passed":
+            out["passed"] += 1
+        else:
+            out[state].append({"name": name, "url": url if url.startswith("https://") else None,
+                               "required": bool(c["isRequired"])})
+    return out
+
+
+def _flags(node):
+    """What the engine's gate rules say about it, in words for the page. The base branch is left to the caller."""
+    ctx = {"base": node["baseRefName"], "repo": f"{github.org()}/{node.get('repo', '')}", "title": node["title"],
+           "files": [{"filename": f["path"]} for f in node["files"]["nodes"]],
+           "changed_files": node["changedFiles"], "changed_lines": node["additions"] + node["deletions"],
+           "is_bot": (node["author"] or {}).get("__typename") == "Bot",
+           "author_association": node["authorAssociation"], "labels": _labels(node)}
+    manual, skip = prboard.apply_gate_rules(prboard.gate_rules_for(prboard.DEFAULT_CONFIG), ctx)
+    big = f"It's big: {_count(ctx['changed_files'], 'file')}, {_count(ctx['changed_lines'], 'line')}."
+    out = []
+    for reason in skip + manual:
+        if reason.startswith("targets protected branch"):
+            continue
+        what, _, detail = reason.partition(": ")
+        out.append({
+            "hold / WIP label": "It's labelled as on hold.",
+            "touches sensitive paths": f"It changes sensitive files: {detail}.",
+            "large diff (files)": big, "large diff (lines)": big,
+            "bot author": "A bot raised it.",
+            "external author": "Someone from outside the org raised it.",
+        }.get(what, reason[:1].upper() + reason[1:] + "."))
+    return list(dict.fromkeys(out))
+
+
+def _check_warnings(checks):
+    out = []
+    if checks["failed"]:
+        out.append(f"{_count(len(checks['failed']), 'check')} failed: {_names(c['name'] for c in checks['failed'])}.")
+    if checks["running"]:
+        n = len(checks["running"])
+        out.append(f"{_count(n, 'check')} {'is' if n == 1 else 'are'} still running: "
+                   f"{_names(c['name'] for c in checks['running'])}.")
+    return out
+
+
+def _not_open(node):
+    if node["state"] != "OPEN":
+        return "It's already merged." if node["state"] == "MERGED" else "It's closed."
+    return "It's still a draft." if node["isDraft"] else None
+
+
+def _cannot_merge(node, permission, checks, approvals):
+    base, status = node["baseRefName"], node["mergeStateStatus"]
+    if _not_open(node):
+        return _not_open(node)
+    if permission not in github.CAN_APPROVE:
+        return "Merging needs write access to this repo."
+    if status in ("CLEAN", "UNSTABLE", "HAS_HOOKS"):
+        return None
+    if status == "DIRTY" or node["mergeable"] == "CONFLICTING":
+        return f"It conflicts with {base}. That has to be fixed first."
+    if status == "BEHIND":
+        return f"It has to be updated with the latest {base} first."
+    if status == "UNKNOWN":
+        return "GitHub is still working out whether it can be merged."
+    why = []
+    if approvals["changes"]:
+        why.append(f"{_names(p['name'] for p in approvals['changes'])} asked for changes")
+    if node["reviewDecision"] == "REVIEW_REQUIRED":
+        short = (approvals["needed"] or 0) - sum(p["counts"] for p in approvals["given"])
+        why.append(f"it needs {_count(short, 'more approval')}" if short > 0 else "it needs another approval")
+    for state, text in (("failed", "a required check failed"), ("running", "a required check is still running")):
+        names = [c["name"] for c in checks[state] if c["required"]]
+        if names:
+            why.append(f"{text}: {_names(names)}")
+    return f"It can't be merged yet: {', and '.join(why) or f'a rule on {base} is blocking it'}."
+
+
+def _details(me, permission, node, can_approve):
+    """Everything the page shows about one PR, and what this person may do with it."""
+    login, by, author = me["login"], _code_by(node), _person(node["author"])
+    reviews = node["latestOpinionatedReviews"]["nodes"]
+    checks = _checks(node)
+    approvals = {
+        "needed": ((node["baseRef"] or {}).get("refUpdateRule") or {}).get("requiredApprovingReviewCount"),
+        "given": [{**_person(r["author"]), "latest": (r["commit"] or {}).get("oid") == node["headRefOid"],
+                   "ownCode": _person(r["author"])["login"] == by["login"], "counts": r["authorCanPushToRepository"]}
+                  for r in reviews if r["state"] == "APPROVED"],
+        "changes": [_person(r["author"]) for r in reviews if r["state"] == "CHANGES_REQUESTED"]}
+    you_approved = _approved_by(login, node)
+
+    cannot_approve = _not_open(node)
+    if not cannot_approve and author["login"] == login:
+        cannot_approve = "It was raised from your GitHub account, and GitHub doesn't let you approve those."
+    elif not cannot_approve and permission not in github.CAN_APPROVE:
+        cannot_approve = "Approving needs write access to this repo."
+    elif not cannot_approve and you_approved == "latest":
+        cannot_approve = "You've approved it."
+
+    flags, shared = _flags(node), _check_warnings(checks)
+    if approvals["changes"]:
+        shared.append(f"{_names(p['name'] for p in approvals['changes'])} asked for changes.")
+    merging = list(shared)
+    if node["baseRefName"] in prboard.DEFAULT_CONFIG["manual_base_branches"]:
+        merging.insert(0, f"It goes into {node['baseRefName']}.")
+    current = [p for p in approvals["given"] if p["latest"]]
+    if not current:
+        merging.append("Nobody has approved the latest version.")
+    elif all(p["ownCode"] for p in current):
+        merging.append("Only the person who wrote it has approved it.")
+    merging += [f for f in flags if "on hold" in f]
+
+    return {
+        "repo": node["repo"], "number": node["number"], "title": node["title"], "url": node["url"],
+        "base": node["baseRefName"], "head": node["headRefOid"], "state": node["state"].lower(), "by": by,
+        "raisedBy": author, "createdAt": node["createdAt"], "updatedAt": node["updatedAt"],
+        "files": node["changedFiles"], "lines": node["additions"] + node["deletions"],
+        "checks": checks, "approval": _approval(node), "approvals": approvals, "canApprove": can_approve,
+        "you": {"ownCode": by["login"] == login, "approved": you_approved, "cannotApprove": cannot_approve,
+                "cannotMerge": _cannot_merge(node, permission, checks, approvals)},
+        "settling": node["state"] == "OPEN" and node["mergeStateStatus"] == "UNKNOWN",
+        "warnings": {"approve": shared + flags, "merge": merging},
+    }
+
+
+def _who_can_approve(me, token, repo):
+    key, now = (me["id"], repo), time.time()
+    with _lock:
+        kept = _approvers.get(key)
+    if kept and now - kept[0] < _APPROVERS_AGE:
+        return kept[1]
+    try:
+        found = github.approvers(token, repo)
+    except ApiError:
+        return []
+    if found is None:       # GitHub tells this only to people with write access; we know who has added a token here
+        found = [{"login": login, "name": name} for login, name in db.rows(
+            """SELECT p.login, p.name FROM {s}.people p JOIN {s}.repo_rights r USING (github_id)
+               WHERE r.repo = %s AND r.permission = ANY(%s)""", (repo, sorted(github.CAN_APPROVE)))]
+    found = sorted(found, key=lambda p: p["name"].lower())
+    with _lock:
+        if len(_approvers) > 2000:
+            _approvers.clear()
+        _approvers[key] = (now, found)
+    return found
+
+
+def _read(me, token, repo, number):
+    who = _queries.submit(_who_can_approve, me, token, repo)
+    try:
+        permission, node = github.one_pr(token, repo, number)
+    except ApiError as e:
+        if e.status == 401:
+            raise Refused(people.token_rejected(me["id"]))
+        if "Could not resolve to" in e.message:
+            raise Refused("That PR doesn't exist, or your token can't see it.")
+        log.warning("one PR: %s %s", e.status, e.message[:200])
+        raise Refused(people.BUSY)
+    return _details(me, permission, {**node, "repo": repo}, who.result())
+
+
+def details(me, repo, number):
+    return _read(me, people.token_of(me["id"]), repo, number)
+
+
+# --- approving and merging ----------------------------------------------------------------
+
+@contextlib.contextmanager
+def _one_at_a_time(key):
+    with _lock:
+        if key in _acting:
+            raise Refused("That's already being done. Give it a moment.")
+        _acting.add(key)
+    try:
+        yield
+    finally:
+        with _lock:
+            _acting.discard(key)
+
+
+def act(me, kind, repo, number, head, seen):
+    """
+    Approve or merge in the person's own name, and return the PR as it is afterwards.
+
+    Everything is read again with their token first. Nothing happens when they may
+    not do it (Refused), or when the PR has a newer commit than `head`, the one they
+    were looking at, or a warning that is not among those they have `seen` (Changed).
+    """
+    token = people.token_of(me["id"])
+    with _one_at_a_time((me["id"], repo, number)):
+        pr = _read(me, token, repo, number)
+        cannot = pr["you"]["cannotApprove" if kind == "approve" else "cannotMerge"]
+        if cannot:
+            raise Changed(cannot, pr)
+        if pr["head"] != head:
+            raise Changed("There's a newer version than the one you were looking at. Check it again.", pr)
+        warnings = pr["warnings"][kind]
+        if not set(warnings) <= set(seen):
+            raise Changed("Something about it has changed. Check it again.", pr)
+        action = db.rows("""INSERT INTO {s}.actions (github_id, login, name, kind, repo, number, title, base, sha,
+                                                     own_code, despite)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+                         (me["id"], me["login"], me["name"], kind, repo, number, pr["title"], pr["base"], head,
+                          pr["you"]["ownCode"], warnings))[0][0]
+        try:
+            (github.approve if kind == "approve" else github.merge)(token, repo, number, head)
+        except ApiError as e:
+            if e.status == 401:
+                raise Refused(people.token_rejected(me["id"]))
+            raise Refused(UNCLEAR if e.status == 0 or e.status >= 500 else f"GitHub refused: {e.message}")
+        db.run("UPDATE {s}.actions SET done = true WHERE id = %s", (action,))
+    _acted(me, kind, repo, number)
+    try:
+        after = _read(me, token, repo, number)
+    except Refused:
+        raise Refused(f"It's {'approved' if kind == 'approve' else 'merged'}, but GitHub didn't answer after that. "
+                      "Open the PR again to see how it is now.")
+    if kind == "approve" and after["head"] != head:
+        raise Changed("A new version arrived while you were approving. Your approval is for the one before it.", after)
+    return after
+
+
+def history(me, limit=100):
+    """Approvals and merges made here, newest first, in repos this person can see."""
+    repos = [r["name"] for r in people.repos(me)["repos"]]
+    return [{"name": r[0], "login": r[1], "kind": r[2], "repo": r[3], "number": r[4], "title": r[5], "base": r[6],
+             "ownCode": r[7], "despite": r[8], "at": r[9],
+             "url": f"https://github.com/{github.org()}/{r[3]}/pull/{r[4]}"}
+            for r in db.rows("""SELECT name, login, kind, repo, number, title, base, own_code, despite, at FROM {s}.actions
+                                WHERE done AND repo = ANY(%s) ORDER BY at DESC LIMIT %s""", (repos, limit))]
