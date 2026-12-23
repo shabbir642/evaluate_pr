@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="prboard">
+  <title>prboard</title>
+  <!-- Favicons do not inherit a text colour, so this one states both.
+       prefers-color-scheme flips the ink for dark browser chrome. -->
+  <style>
+    .ink { stroke: #14161A }
+    @media (prefers-color-scheme: dark) { .ink { stroke: #F7F6F3 } }
+  </style>
+  <g class="ink" fill="none" stroke-width="6" stroke-linecap="round">
+    <path d="M12 32H52"/>
+    <path d="M12 48C24 48 24 32 34 32"/>
+  </g>
+  <path d="M46 19V45" fill="none" stroke="#1E8E5A" stroke-width="6" stroke-linecap="round"/>
+</svg>

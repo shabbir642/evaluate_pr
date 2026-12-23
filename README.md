@@ -1,3 +1,5 @@
+<img src="assets/prboard-mark.svg" width="56" alt="">
+
 # prboard
 
 Automates the mundane half of PR review: find the PR, wait for checks, and —

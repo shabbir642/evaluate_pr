@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="prboard">
+  <title>prboard</title>
+  <!-- Trunk and incoming branch inherit the surrounding text colour, so the
+       mark works on light and dark without a second file. The gate keeps its
+       accent: it is the one thing that can stop a merge. -->
+  <g fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round">
+    <path d="M12 32H52"/>
+    <path d="M12 48C24 48 24 32 34 32"/>
+  </g>
+  <path d="M46 19V45" fill="none" stroke="#1E8E5A" stroke-width="6" stroke-linecap="round"/>
+</svg>

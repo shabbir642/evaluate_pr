@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="prboard">
+  <title>prboard</title>
+  <!-- One colour throughout, for print, stamps, laser and anywhere the accent
+       cannot be reproduced. Inherits the surrounding text colour. -->
+  <g fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round">
+    <path d="M12 32H52"/>
+    <path d="M12 48C24 48 24 32 34 32"/>
+    <path d="M46 19V45"/>
+  </g>
+</svg>
