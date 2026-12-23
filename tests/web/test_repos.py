@@ -83,7 +83,9 @@ def test_health_and_debug(browser, ana, monkeypatch):
     b = browser()
     assert b.get("/healthz").data == b"ok"
     monkeypatch.setenv("APP_COMMIT", "abc")
-    assert b.get("/debug").json == {"commit": "abc", "database": "ok", "tokenKey": "ok"}
+    d = b.get("/debug").json
+    assert d.pop("automatic").keys() == {"slack", "people", "posts", "secondsAgo"}
+    assert d == {"commit": "abc", "database": "ok", "tokenKey": "ok"}
     monkeypatch.setenv("TOKEN_KEY", "c2hvcnQ=")
     r = b.get("/debug")
     assert r.status_code == 503 and r.json["tokenKey"] == "RuntimeError" and r.json["database"] == "ok"

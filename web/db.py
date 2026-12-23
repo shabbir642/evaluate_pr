@@ -46,6 +46,11 @@ _DDL = [
          base text NOT NULL, sha text NOT NULL,
          own_code boolean NOT NULL, despite text[] NOT NULL,
          at timestamptz NOT NULL DEFAULT now(), done boolean NOT NULL DEFAULT false)""",
+    """ALTER TABLE {s}.actions ADD COLUMN IF NOT EXISTS
+         how text NOT NULL DEFAULT 'click' CHECK (how IN ('click', 'automatic'))""",
+    # Since when their approvals, and merges, happen without a click. Null: they don't.
+    """ALTER TABLE {s}.people ADD COLUMN IF NOT EXISTS approve_since timestamptz,
+                             ADD COLUMN IF NOT EXISTS merge_since timestamptz""",
 ]
 
 

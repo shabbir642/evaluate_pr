@@ -16,6 +16,7 @@
   <nav class="pages" aria-label="Pages" hidden>
     <a href="#prs">PRs</a>
     <a href="#repos">Repos</a>
+    <a href="#automatic" hidden>Automatic</a>
     <a href="#history">History</a>
   </nav>
   <span class="account">
@@ -65,6 +66,21 @@
     <ul class="prs" id="pr-list"></ul>
     <p class="empty" id="pr-empty" hidden></p>
     <p class="aside"><span id="pr-checked"></span> <button type="button" class="link" id="pr-refresh">Check again</button></p>
+  </section>
+
+  <section data-page="automatic" id="page-automatic" aria-labelledby="auto-title" hidden>
+    <p class="notice soft" id="auto-problem" hidden></p>
+    <h1 id="auto-title">Automatic approval</h1>
+    <p class="lede">When someone posts a PR link in <span class="channel">Slack</span>, it's approved in your name without a click, if all of this is true:</p>
+    <ul class="rules" id="auto-rules"></ul>
+    <div class="switches">
+      <label class="switch"><input type="checkbox" role="switch" id="auto-on"> Approve for me</label>
+      <label class="switch"><input type="checkbox" role="switch" id="auto-merge" disabled> Merge for me too, once it has all its approvals</label>
+    </div>
+    <p class="aside">Only links posted after you switch it on count. When several people have it on, they take turns, and a PR gets no more approvals than it needs. After a new push, the link has to be posted again.</p>
+    <h2>Posted in <span class="channel">Slack</span> in the last day</h2>
+    <ul class="history" id="auto-posts"></ul>
+    <p class="empty" id="auto-empty">Nothing to show. PRs posted there appear here while someone has this on, with what happened to them.</p>
   </section>
 
   <section data-page="history" aria-labelledby="history-title" hidden>

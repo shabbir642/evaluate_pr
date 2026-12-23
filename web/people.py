@@ -98,9 +98,11 @@ def mark_problem(github_id, text):
     return text
 
 
-def token_rejected(github_id):
-    return mark_problem(github_id, "GitHub no longer accepts your token. It may have expired or been deleted. "
-                                   "Add a new one.")
+def token_rejected(github_id, token):
+    """GitHub said no to this token. Noted only while it is still the one we keep: they may just have replaced it."""
+    text = "GitHub no longer accepts your token. It may have expired or been deleted. Add a new one."
+    db.run("UPDATE {s}.tokens SET problem = %s WHERE github_id = %s AND last4 = %s", (text, github_id, token[-4:]))
+    return text
 
 
 def repos(me, refresh=False):
@@ -119,7 +121,7 @@ def repos(me, refresh=False):
             at = _now()
         except ApiError as e:
             if e.status == 401:
-                raise Refused(token_rejected(me["id"]))
+                raise Refused(token_rejected(me["id"], token))
             stale = True
     got = db.rows("SELECT repo, permission, archived FROM {s}.repo_rights WHERE github_id = %s ORDER BY lower(repo)",
                   (me["id"],))

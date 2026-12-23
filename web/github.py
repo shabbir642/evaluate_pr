@@ -51,11 +51,18 @@ _ONE = """query OnePR($org: String!, $repo: String!, $number: Int!) {
       headRepositoryOwner { login ... on User { name } }
       labels(first: 20) { nodes { name } }
       files(first: 100) { nodes { path } }
-      baseRef { refUpdateRule { requiredApprovingReviewCount } }
+      baseRef {
+        refUpdateRule { requiredApprovingReviewCount requiredStatusCheckContexts }
+        rules(first: 50) { nodes { parameters {
+          ... on PullRequestParameters { requiredApprovingReviewCount }
+          ... on RequiredStatusChecksParameters { requiredStatusChecks { context } }
+        } } }
+      }
+      authors: commits(last: 100) { totalCount nodes { commit { author { user { login } } } } }
       latestOpinionatedReviews(first: 50) {
         nodes { state authorCanPushToRepository author { login ... on User { name } } commit { oid } }
       }
-      commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+      commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { totalCount nodes {
         __typename
         ... on CheckRun { name status conclusion detailsUrl isRequired(pullRequestNumber: $number) }
         ... on StatusContext { context state targetUrl isRequired(pullRequestNumber: $number) }

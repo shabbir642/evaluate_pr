@@ -8,6 +8,7 @@
 #   DEPLOY_SSH_KEY, DEPLOY_KNOWN_HOSTS          the gate's key and the server's host key
 #   GH_OAUTH_CLIENT_ID, GH_OAUTH_CLIENT_SECRET  the GitHub OAuth app people sign in with
 #   DATABASE_URL                                Postgres
+#   SLACK_BOT_TOKEN                             optional: the Slack app's bot token (xoxb-), for automatic approval
 # A secret change needs a deploy to reach the server.
 name: deploy
 on:
@@ -67,7 +68,7 @@ jobs:
           jq -r .DEPLOY_SSH_KEY <<<"$SECRETS" >"$d/key"
           chmod 600 "$d/key"
           jq -r .DEPLOY_KNOWN_HOSTS <<<"$SECRETS" >"$d/known_hosts"
-          jq -r 'to_entries[] | select(.key | test("^(DATABASE_URL|GH_OAUTH_CLIENT_(ID|SECRET))$")) | "\(.key)=\(.value)"' \
+          jq -r 'to_entries[] | select(.key | test("^(DATABASE_URL|GH_OAUTH_CLIENT_(ID|SECRET)|SLACK_BOT_TOKEN)$")) | "\(.key)=\(.value)"' \
             <<<"$SECRETS" |
             ssh -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
               -o UserKnownHostsFile="$d/known_hosts" -o ConnectTimeout=20 -o ServerAliveInterval=15 \

@@ -9,7 +9,7 @@ import time
 
 from flask import Flask, g, jsonify, redirect, request, send_from_directory
 
-from . import crypto, db, people, prs, signin
+from . import automatic, crypto, db, people, prs, signin, slack
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 log = logging.getLogger("evaluate-pr")
@@ -116,7 +116,8 @@ def create_app():
 
         state = {"database": check(lambda: db.row("SELECT 1 FROM {s}.people LIMIT 1")),
                  "tokenKey": check(lambda: crypto.seal("", 0))}
-        return jsonify(commit=os.environ.get("APP_COMMIT"), **state), 200 if set(state.values()) == {"ok"} else 503
+        return (jsonify(commit=os.environ.get("APP_COMMIT"), automatic=automatic.state(), **state),
+                200 if set(state.values()) == {"ok"} else 503)
 
     # --- sign-in ----------------------------------------------------------------------
 
@@ -154,7 +155,7 @@ def create_app():
     @app.get("/api/me")
     def me():
         token = people.token_info(g.me)
-        return jsonify(login=g.me["login"], name=g.me["name"], avatar=g.me["avatar"], token=token and {
+        return jsonify(login=g.me["login"], name=g.me["name"], avatar=g.me["avatar"], automatic=slack.ready(), token=token and {
             "last4": token["last4"], "problem": token["problem"],
             "expiresAt": _iso(token["expiresAt"]), "addedAt": _iso(token["addedAt"])})
 
@@ -168,12 +169,14 @@ def create_app():
             return _error(429, "That's a lot of tries. Wait ten minutes and try again.")
         people.add_token(g.me, token)
         prs.forget(g.me["id"])
+        automatic.changed()
         return me()
 
     @app.delete("/api/token")
     def remove_token():
         people.remove_token(g.me)
         prs.forget(g.me["id"])
+        automatic.changed()
         return me()
 
     @app.get("/api/repos")
@@ -209,7 +212,23 @@ def create_app():
     def history():
         return jsonify(items=[{**a, "at": _iso(a["at"])} for a in prs.history(g.me)])
 
+    @app.get("/api/automatic")
+    def automatic_page():
+        if not slack.ready():
+            return _error(404, "Slack isn't connected to this site.")
+        got = automatic.page(g.me)
+        return jsonify(**{**got, "posts": [{**p, "at": _iso(p["at"])} for p in got["posts"]]})
+
+    @app.post("/api/automatic")
+    def automatic_switch():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or not all(isinstance(body.get(k), bool) for k in ("on", "merge")):
+            return _error(400, "That request was incomplete. Reload the page and try again.")
+        automatic.switch(g.me, body["on"], body["merge"])
+        return automatic_page()
+
     return app
 
 
 app = create_app()
+automatic.start()

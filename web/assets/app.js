@@ -1,5 +1,6 @@
 /* The page around everything: who is signed in, their token, the repos, the history, and which of them is shown. */
 import { $, ago, api, day, el, link, say, toggle } from "./common.js";
+import { loadAutomatic } from "./automatic.js";
 import { forgetPrs, loadPrs, openFromAddress } from "./prs.js";
 
 const ACCESS = { ADMIN: "Admin", MAINTAIN: "Maintain", WRITE: "Write", TRIAGE: "Triage", READ: "Read" };
@@ -145,7 +146,7 @@ async function loadHistory() {
     say("");
     $("#history-list").replaceChildren(...items.map((item) => el("li", {},
       el("p", {}, el("b", { textContent: item.name }), item.kind === "merge" ? " merged " : " approved ", link(item.url, item.title)),
-      el("p", { className: "quiet" }, `${item.repo} #${item.number} into ${item.base}, ${ago(item.at)}`),
+      el("p", { className: "quiet" }, `${item.repo} #${item.number} into ${item.base}, ${item.how === "automatic" ? "automatically, " : ""}${ago(item.at)}`),
       item.ownCode && el("p", { className: "soon", textContent: item.kind === "merge" ? "Their own code." : "They approved their own code." }),
       item.despite.length > 0 && el("p", { className: "quiet", textContent: `Went ahead although: ${item.despite.join(" ")}` }))));
     $("#history-empty").hidden = items.length > 0;
@@ -159,6 +160,7 @@ async function loadHistory() {
 const OPEN = {
   prs: () => loadPrs(),
   repos: () => (state.repos ? drawRepos() : loadRepos(false)),
+  automatic: loadAutomatic,
   history: loadHistory,
 };
 
@@ -166,7 +168,7 @@ function route() {
   const { token } = state.me;
   if (!token || token.problem) return;
   const [wanted, repo, number] = location.hash.slice(1).split("/");
-  const page = OPEN[wanted] ? wanted : "prs";
+  const page = OPEN[wanted] && (wanted !== "automatic" || state.me.automatic) ? wanted : "prs";
   $("#connect").hidden = true;
   for (const section of document.querySelectorAll("[data-page]")) section.hidden = section.dataset.page !== page;
   for (const item of document.querySelectorAll(".pages a")) {
@@ -186,6 +188,7 @@ function render() {
   }
   const ready = me.token && !me.token.problem;
   $(".pages").hidden = !ready;
+  $('.pages [href="#automatic"]').hidden = !me.automatic;
   say(me.token && me.token.problem);
   if (!ready) {
     showConnect(false);

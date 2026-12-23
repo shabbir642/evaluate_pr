@@ -15,7 +15,7 @@ os.environ.update(
     PUBLIC_URL=SITE, GH_OAUTH_CLIENT_ID="client-id", GH_OAUTH_CLIENT_SECRET="client-secret",
     TOKEN_KEY=base64.urlsafe_b64encode(b"k" * 32).decode())
 
-from web import db, github, prs  # noqa: E402
+from web import automatic, db, github, prs, slack  # noqa: E402
 from web.app import create_app  # noqa: E402
 
 if not os.environ["DATABASE_URL"]:
@@ -36,6 +36,12 @@ class PR:
         self.approvals, self.changes, self.asked, self.labels = [], [], [], []       # approvals: (login, version)
         self.checks = [("build", "passed", True)]                                    # (name, state, required)
         self.files, self.size, self.kind, self.association = ["src/a.js"], (1, 20), "User", "MEMBER"
+        self.wrote = [by]           # the commits' authors
+        self.readers = []           # people without write access: their approvals don't count
+        self.expected = []          # required checks that haven't started
+        self.hidden = []            # states of checks beyond the ones GitHub lists
+        self.older = 0              # commits beyond the ones GitHub lists
+        self.ruleset = None         # approvals a ruleset asks for, next to the branch's own rule
         self.status = None          # overrides what GitHub would say about merging
         self.lingers = False        # the search still finds it after it was merged
         for name, value in more.items():
@@ -48,27 +54,29 @@ class PR:
     def decision(self):
         if self.changes:
             return "CHANGES_REQUESTED"
-        if not self.needed:
+        needed = max(self.needed, self.ruleset or 0)
+        if not needed:
             return None
-        return "APPROVED" if len(self.approvals) >= self.needed else "REVIEW_REQUIRED"
+        return "APPROVED" if len(self.approvals) >= needed else "REVIEW_REQUIRED"
 
     def merge_status(self):
         if self.status:
             return self.status
-        bad = [required for _, state, required in self.checks if state != "passed"]
+        bad = [required for _, state, required in self.checks if state in ("failed", "running")] + [True for _ in self.expected]
         if self.decision() in ("CHANGES_REQUESTED", "REVIEW_REQUIRED") or any(bad):
             return "BLOCKED"
         return "UNSTABLE" if bad else "CLEAN"
 
     def node(self, permission):
         person = lambda login: {"login": login, "name": login.title(), "__typename": self.kind}      # noqa: E731
-        states = {s for _, s, _ in self.checks}
+        states = {s for _, s, _ in self.checks} | set(self.hidden)
         rollup = self.checks and {
             "state": "FAILURE" if "failed" in states else "PENDING" if "running" in states else "SUCCESS",
-            "contexts": {"nodes": [{
+            "contexts": {"totalCount": len(self.checks) + len(self.hidden), "nodes": [{
                 "__typename": "CheckRun", "name": name, "isRequired": required, "detailsUrl": f"https://ci.test/{name}",
                 "status": "IN_PROGRESS" if state == "running" else "COMPLETED",
-                "conclusion": {"passed": "SUCCESS", "failed": "FAILURE"}.get(state)} for name, state, required in self.checks]}}
+                "conclusion": {"passed": "SUCCESS", "failed": "FAILURE", "skipped": "SKIPPED"}.get(state)}
+                for name, state, required in self.checks]}}
         reviews = [("APPROVED", who, version) for who, version in self.approvals] + [
             ("CHANGES_REQUESTED", who, self.head) for who in self.changes]
         return {
@@ -82,9 +90,15 @@ class PR:
             "repository": {"name": self.repo, "viewerPermission": permission},
             "labels": {"nodes": [{"name": name} for name in self.labels]}, "files": {"nodes": [{"path": f} for f in self.files]},
             "reviewRequests": {"nodes": [{"requestedReviewer": {"login": who}} for who in self.asked]},
-            "baseRef": {"refUpdateRule": self.needed and {"requiredApprovingReviewCount": self.needed} or None},
+            "authors": {"totalCount": len(self.wrote) + self.older, "nodes": [{"commit": {"author": {"user": who and {"login": who}}}} for who in self.wrote]},
+            "baseRef": {
+                "refUpdateRule": (self.needed or self.expected) and {
+                    "requiredApprovingReviewCount": self.needed or None,
+                    "requiredStatusCheckContexts": [name for name, _, required in self.checks if required] + self.expected} or None,
+                "rules": {"nodes": [{"parameters": None}] + [
+                    {"parameters": {"requiredApprovingReviewCount": self.ruleset}} for _ in [0] if self.ruleset]}},
             "latestOpinionatedReviews": {"nodes": [{"state": state, "author": person(who), "commit": {"oid": version},
-                                                    "authorCanPushToRepository": True} for state, who, version in reviews]},
+                                                    "authorCanPushToRepository": who not in self.readers} for state, who, version in reviews]},
             "commits": {"nodes": [{"commit": {"statusCheckRollup": rollup or None}}]}}
 
 
@@ -199,8 +213,10 @@ def gh(monkeypatch):
 def clean():
     for table in ("people", "sessions", "actions"):
         db.run("DELETE FROM {s}." + table)
-    for kept in (prs._lists, prs._approvers, prs._acting):
+    for kept in (prs._lists, prs._approvers, prs._acting, automatic._posts, automatic._last):
         kept.clear()
+    automatic._reload()
+    slack._kept.update(at=0.0, links={})
 
 
 class Browser:

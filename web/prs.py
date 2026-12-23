@@ -166,7 +166,7 @@ def _fetch(me, token, entry):
         log.info("list: %d PRs, %d looked at closely, %.1f s", len(nodes), asked, time.time() - began)
     except ApiError as e:
         entry.stale = True
-        entry.refused = people.token_rejected(me["id"]) if e.status == 401 else None
+        entry.refused = people.token_rejected(me["id"], token) if e.status == 401 else None
     except Exception:
         entry.stale = True
         log.exception("list")
@@ -234,25 +234,42 @@ def _count(n, one, many=None):
     return f"{n:,} {one if n == 1 else many or one + 's'}"
 
 
-def _checks(node):
-    """{failed, running: [{name, url, required}], passed: count}"""
-    out = {"failed": [], "running": [], "passed": 0}
-    for c in (_rollup(node).get("contexts") or {}).get("nodes") or []:
+def _branch_asks_for(node):
+    """(how many approvals, the names of checks) the target branch requires, in its own rule and in rulesets."""
+    branch = node["baseRef"] or {}
+    rules = [branch.get("refUpdateRule") or {}] + [r["parameters"] or {} for r in (branch.get("rules") or {}).get("nodes") or []]
+    counts = [r["requiredApprovingReviewCount"] for r in rules if r.get("requiredApprovingReviewCount") is not None]
+    checks = {name for r in rules for name in r.get("requiredStatusCheckContexts") or []}
+    checks |= {c["context"] for r in rules for c in r.get("requiredStatusChecks") or []}
+    return max(counts, default=None), checks
+
+
+_CONCLUSION = {"SUCCESS": "passed", "NEUTRAL": "skipped", "SKIPPED": "skipped"}
+
+
+def _checks(node, required):
+    """
+    {state, failed, running: [{name, url, required}], missing: [required ones that didn't start],
+     passed, skipped, unlisted: counts}. GitHub lists 100 of them; `state` is about all.
+    """
+    listed = _rollup(node).get("contexts") or {"totalCount": 0, "nodes": []}
+    out = {"state": _checks_state(node), "failed": [], "running": [], "passed": 0, "skipped": 0,
+           "unlisted": listed["totalCount"] - len(listed["nodes"])}
+    missing = set(required)
+    for c in listed["nodes"]:
         if c["__typename"] == "CheckRun":
             name, url = c["name"], c["detailsUrl"] or ""
-            if c["status"] != "COMPLETED":
-                state = "running"
-            else:
-                state = "passed" if c["conclusion"] in ("SUCCESS", "NEUTRAL", "SKIPPED") else "failed"
+            state = _CONCLUSION.get(c["conclusion"], "failed") if c["status"] == "COMPLETED" else "running"
         else:
             name, url = c["context"], c["targetUrl"] or ""
             state = _ROLLUP.get(c["state"], "failed")
-        if state == "passed":
-            out["passed"] += 1
+        missing.discard(name)
+        if state in ("passed", "skipped"):
+            out[state] += 1
         else:
             out[state].append({"name": name, "url": url if url.startswith("https://") else None,
                                "required": bool(c["isRequired"])})
-    return out
+    return {**out, "missing": sorted(missing)}
 
 
 def _flags(node):
@@ -279,7 +296,7 @@ def _flags(node):
     return list(dict.fromkeys(out))
 
 
-def _check_warnings(checks):
+def check_warnings(checks):
     out = []
     if checks["failed"]:
         out.append(f"{_count(len(checks['failed']), 'check')} failed: {_names(c['name'] for c in checks['failed'])}.")
@@ -287,6 +304,9 @@ def _check_warnings(checks):
         n = len(checks["running"])
         out.append(f"{_count(n, 'check')} {'is' if n == 1 else 'are'} still running: "
                    f"{_names(c['name'] for c in checks['running'])}.")
+    if checks["missing"]:
+        n = len(checks["missing"])
+        out.append(f"{_count(n, 'required check')} {'has' if n == 1 else 'have'} not started: {_names(checks['missing'])}.")
     return out
 
 
@@ -294,6 +314,10 @@ def _not_open(node):
     if node["state"] != "OPEN":
         return "It's already merged." if node["state"] == "MERGED" else "It's closed."
     return "It's still a draft." if node["isDraft"] else None
+
+
+def _conflicts(node):
+    return node["mergeStateStatus"] == "DIRTY" or node["mergeable"] == "CONFLICTING"
 
 
 def _cannot_merge(node, permission, checks, approvals):
@@ -304,7 +328,7 @@ def _cannot_merge(node, permission, checks, approvals):
         return "Merging needs write access to this repo."
     if status in ("CLEAN", "UNSTABLE", "HAS_HOOKS"):
         return None
-    if status == "DIRTY" or node["mergeable"] == "CONFLICTING":
+    if _conflicts(node):
         return f"It conflicts with {base}. That has to be fixed first."
     if status == "BEHIND":
         return f"It has to be updated with the latest {base} first."
@@ -320,6 +344,8 @@ def _cannot_merge(node, permission, checks, approvals):
         names = [c["name"] for c in checks[state] if c["required"]]
         if names:
             why.append(f"{text}: {_names(names)}")
+    if checks["missing"]:
+        why.append(f"a required check has not started: {_names(checks['missing'])}")
     return f"It can't be merged yet: {', and '.join(why) or f'a rule on {base} is blocking it'}."
 
 
@@ -327,9 +353,13 @@ def _details(me, permission, node, can_approve):
     """Everything the page shows about one PR, and what this person may do with it."""
     login, by, author = me["login"], _code_by(node), _person(node["author"])
     reviews = node["latestOpinionatedReviews"]["nodes"]
-    checks = _checks(node)
+    needed, required = _branch_asks_for(node)
+    checks = _checks(node, required)
+    commits = node["authors"]
+    wrote = {((c["commit"]["author"] or {}).get("user") or {}).get("login") for c in commits["nodes"]}
+    wrote_some = login in wrote | {by["login"], author["login"]} or commits["totalCount"] > len(commits["nodes"])   # or can't tell
     approvals = {
-        "needed": ((node["baseRef"] or {}).get("refUpdateRule") or {}).get("requiredApprovingReviewCount"),
+        "needed": needed,
         "given": [{**_person(r["author"]), "latest": (r["commit"] or {}).get("oid") == node["headRefOid"],
                    "ownCode": _person(r["author"])["login"] == by["login"], "counts": r["authorCanPushToRepository"]}
                   for r in reviews if r["state"] == "APPROVED"],
@@ -344,7 +374,7 @@ def _details(me, permission, node, can_approve):
     elif not cannot_approve and you_approved == "latest":
         cannot_approve = "You've approved it."
 
-    flags, shared = _flags(node), _check_warnings(checks)
+    flags, shared = _flags(node), check_warnings(checks)
     if approvals["changes"]:
         shared.append(f"{_names(p['name'] for p in approvals['changes'])} asked for changes.")
     merging = list(shared)
@@ -360,10 +390,12 @@ def _details(me, permission, node, can_approve):
     return {
         "repo": node["repo"], "number": node["number"], "title": node["title"], "url": node["url"],
         "base": node["baseRefName"], "head": node["headRefOid"], "state": node["state"].lower(), "by": by,
+        "draft": node["isDraft"], "conflict": _conflicts(node),
         "raisedBy": author, "createdAt": node["createdAt"], "updatedAt": node["updatedAt"],
         "files": node["changedFiles"], "lines": node["additions"] + node["deletions"],
         "checks": checks, "approval": _approval(node), "approvals": approvals, "canApprove": can_approve,
-        "you": {"ownCode": by["login"] == login, "approved": you_approved, "cannotApprove": cannot_approve,
+        "you": {"ownCode": by["login"] == login, "wroteSome": wrote_some,
+                "approved": you_approved, "cannotApprove": cannot_approve,
                 "cannotMerge": _cannot_merge(node, permission, checks, approvals)},
         "settling": node["state"] == "OPEN" and node["mergeStateStatus"] == "UNKNOWN",
         "warnings": {"approve": shared + flags, "merge": merging},
@@ -392,28 +424,29 @@ def _who_can_approve(me, token, repo):
     return found
 
 
-def _read(me, token, repo, number):
-    who = _queries.submit(_who_can_approve, me, token, repo)
+def read(me, token, repo, number, who=True):
+    """The PR as this person's token sees it now. Who else can approve is another request; who=False saves it."""
+    others = _queries.submit(_who_can_approve, me, token, repo) if who else None
     try:
         permission, node = github.one_pr(token, repo, number)
     except ApiError as e:
         if e.status == 401:
-            raise Refused(people.token_rejected(me["id"]))
+            raise Refused(people.token_rejected(me["id"], token))
         if "Could not resolve to" in e.message:
             raise Refused("That PR doesn't exist, or your token can't see it.")
         log.warning("one PR: %s %s", e.status, e.message[:200])
         raise Refused(people.BUSY)
-    return _details(me, permission, {**node, "repo": repo}, who.result())
+    return _details(me, permission, {**node, "repo": repo}, others.result() if others else [])
 
 
 def details(me, repo, number):
-    return _read(me, people.token_of(me["id"]), repo, number)
+    return read(me, people.token_of(me["id"]), repo, number)
 
 
 # --- approving and merging ----------------------------------------------------------------
 
 @contextlib.contextmanager
-def _one_at_a_time(key):
+def one_at_a_time(key):
     with _lock:
         if key in _acting:
             raise Refused("That's already being done. Give it a moment.")
@@ -425,6 +458,23 @@ def _one_at_a_time(key):
             _acting.discard(key)
 
 
+def do(me, token, kind, pr, despite, how="click"):
+    """Approve or merge exactly the version in `pr`, which was read just now, and write down who did it and how."""
+    action = db.rows("""INSERT INTO {s}.actions (github_id, login, name, kind, repo, number, title, base, sha,
+                                                 own_code, despite, how)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+                     (me["id"], me["login"], me["name"], kind, pr["repo"], pr["number"], pr["title"], pr["base"], pr["head"],
+                      pr["you"]["ownCode"], despite, how))[0][0]
+    try:
+        (github.approve if kind == "approve" else github.merge)(token, pr["repo"], pr["number"], pr["head"])
+    except ApiError as e:
+        if e.status == 401:
+            raise Refused(people.token_rejected(me["id"], token))
+        raise Refused(UNCLEAR if e.status == 0 or e.status >= 500 else f"GitHub refused: {e.message}")
+    db.run("UPDATE {s}.actions SET done = true WHERE id = %s", (action,))
+    _acted(me, kind, pr["repo"], pr["number"])
+
+
 def act(me, kind, repo, number, head, seen):
     """
     Approve or merge in the person's own name, and return the PR as it is afterwards.
@@ -434,8 +484,8 @@ def act(me, kind, repo, number, head, seen):
     were looking at, or a warning that is not among those they have `seen` (Changed).
     """
     token = people.token_of(me["id"])
-    with _one_at_a_time((me["id"], repo, number)):
-        pr = _read(me, token, repo, number)
+    with one_at_a_time((me["id"], repo, number)):
+        pr = read(me, token, repo, number)
         cannot = pr["you"]["cannotApprove" if kind == "approve" else "cannotMerge"]
         if cannot:
             raise Changed(cannot, pr)
@@ -444,21 +494,9 @@ def act(me, kind, repo, number, head, seen):
         warnings = pr["warnings"][kind]
         if not set(warnings) <= set(seen):
             raise Changed("Something about it has changed. Check it again.", pr)
-        action = db.rows("""INSERT INTO {s}.actions (github_id, login, name, kind, repo, number, title, base, sha,
-                                                     own_code, despite)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
-                         (me["id"], me["login"], me["name"], kind, repo, number, pr["title"], pr["base"], head,
-                          pr["you"]["ownCode"], warnings))[0][0]
-        try:
-            (github.approve if kind == "approve" else github.merge)(token, repo, number, head)
-        except ApiError as e:
-            if e.status == 401:
-                raise Refused(people.token_rejected(me["id"]))
-            raise Refused(UNCLEAR if e.status == 0 or e.status >= 500 else f"GitHub refused: {e.message}")
-        db.run("UPDATE {s}.actions SET done = true WHERE id = %s", (action,))
-    _acted(me, kind, repo, number)
+        do(me, token, kind, pr, warnings)
     try:
-        after = _read(me, token, repo, number)
+        after = read(me, token, repo, number)
     except Refused:
         raise Refused(f"It's {'approved' if kind == 'approve' else 'merged'}, but GitHub didn't answer after that. "
                       "Open the PR again to see how it is now.")
@@ -471,7 +509,7 @@ def history(me, limit=100):
     """Approvals and merges made here, newest first, in repos this person can see."""
     repos = [r["name"] for r in people.repos(me)["repos"]]
     return [{"name": r[0], "login": r[1], "kind": r[2], "repo": r[3], "number": r[4], "title": r[5], "base": r[6],
-             "ownCode": r[7], "despite": r[8], "at": r[9],
+             "ownCode": r[7], "despite": r[8], "at": r[9], "how": r[10],
              "url": f"https://github.com/{github.org()}/{r[3]}/pull/{r[4]}"}
-            for r in db.rows("""SELECT name, login, kind, repo, number, title, base, own_code, despite, at FROM {s}.actions
+            for r in db.rows("""SELECT name, login, kind, repo, number, title, base, own_code, despite, at, how FROM {s}.actions
                                 WHERE done AND repo = ANY(%s) ORDER BY at DESC LIMIT %s""", (repos, limit))]

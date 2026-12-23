@@ -160,7 +160,7 @@ function open(key) {
 
 const summary = (d) => ({
   repo: d.repo, number: d.number, title: d.title, base: d.base, by: d.by, updatedAt: d.updatedAt,
-  checks: d.checks.failed.length ? "failed" : d.checks.running.length ? "running" : d.checks.passed ? "passed" : "none",
+  checks: d.checks.state,
   approval: d.approval,
   selfApproved: d.approvals.given.some((person) => person.ownCode),
 });
@@ -232,24 +232,25 @@ function start(row, kind) {
   row.panel.querySelector(".cancel").focus();
 }
 
-function approvalsText({ needed, given, changes }) {
+function approvalsText({ needed, given, changes }, approval) {
   const have = given.filter((person) => person.counts).length;
   const names = given.map((person) => {
     const notes = [person.ownCode && "wrote it", !person.latest && "an older version"].filter(Boolean);
     return person.name + (notes.length ? ` (${notes.join(", ")})` : "");
   });
-  const parts = [needed ? `${have} of ${needed}` : given.length ? "Not required, but given" : "Not required"];
+  const parts = [needed ? `${have} of ${needed}` : approval === "needed" ? "Still needed" : given.length ? "Not required, but given" : "Not required"];
   if (names.length) parts[0] += `: ${names.join(", ")}`;
   if (changes.length) parts.push(`${changes.map((person) => person.name).join(", ")} asked for changes`);
   return parts.join(". ");
 }
 
-function checksText({ failed, running, passed }) {
+function checksText({ failed, running, missing, passed, skipped }) {
   const out = [];
   const named = (checks) => checks.flatMap((check, i) => [i ? ", " : "", check.url ? link(check.url, check.name) : check.name]);
   if (failed.length) out.push(`${failed.length} failed: `, ...named(failed), ". ");
   if (running.length) out.push(`${running.length} running: `, ...named(running), ". ");
-  if (passed) out.push(`${passed} passed`);
+  if (missing.length) out.push(`${missing.length} required but not started: ${missing.join(", ")}. `);
+  if (passed || skipped) out.push([passed && `${passed} passed`, skipped && `${skipped} skipped`].filter(Boolean).join(", "));
   return out.length ? out : ["None ran"];
 }
 
@@ -280,7 +281,7 @@ function fillPanel(row) {
   const { cannotApprove, cannotMerge, ownCode } = d.you;
   const fact = (name, ...value) => [el("dt", { textContent: name }), el("dd", {}, ...value)];
   const facts = el("dl", { className: "facts" },
-    ...fact("Approvals", approvalsText(d.approvals)),
+    ...fact("Approvals", approvalsText(d.approvals, d.approval)),
     ...fact("Checks", ...checksText(d.checks)),
     ...fact("Size", `${plural(d.files, "file")}, ${plural(d.lines, "line")}`),
     ...fact("Can approve", peopleText(d.canApprove)));

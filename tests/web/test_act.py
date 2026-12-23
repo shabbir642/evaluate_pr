@@ -32,9 +32,10 @@ def test_one_pr_in_full(gh, ana):
     assert d["approvals"]["needed"] == 2 and d["approval"] == "approved"
     assert [(p["name"], p["latest"], p["ownCode"]) for p in d["approvals"]["given"]] == [("Ben", False, False), ("Cleo", True, True)]
     assert d["checks"] == {"failed": [{"name": "lint", "url": "https://ci.test/lint", "required": False}],
-                           "running": [{"name": "e2e", "url": "https://ci.test/e2e", "required": True}], "passed": 1}
+                           "running": [{"name": "e2e", "url": "https://ci.test/e2e", "required": True}],
+                           "missing": [], "passed": 1, "skipped": 0, "unlisted": 0, "state": "failed"}
     assert [p["name"] for p in d["canApprove"]] == ["Ana", "Ben"] and (d["files"], d["lines"]) == (3, 1200)
-    assert d["you"] == {"ownCode": False, "approved": None, "cannotApprove": None,
+    assert d["you"] == {"ownCode": False, "wroteSome": False, "approved": None, "cannotApprove": None,
                         "cannotMerge": "It can't be merged yet: a required check is still running: e2e."}
 
 
@@ -71,6 +72,8 @@ def test_when_you_cannot_approve_it_says_why_and_does_nothing(gh, ana, what, say
     (dict(needed=0, checks=[("e2e", "failed", True)]), "a required check failed: e2e"),
     (dict(needed=0, checks=[("e2e", "failed", True)], changes=["ben"]), "Ben asked for changes, and a required check failed: e2e"),
     (dict(needed=0, status="BLOCKED"), "a rule on uat is blocking it"),
+    (dict(needed=0, expected=["e2e"]), "a required check has not started: e2e"),
+    (dict(needed=0, ruleset=2), "it needs 2 more approvals"),
     (dict(status="DIRTY"), "conflicts with uat"), (dict(status="BEHIND"), "updated with the latest uat"),
     (dict(status="UNKNOWN"), "still working out"), (dict(draft=True), "draft"), (dict(state="MERGED"), "already merged"),
     (dict(repo="infra", needed=0), "write access"),
@@ -85,6 +88,7 @@ def test_when_it_cannot_be_merged_it_says_why_and_does_nothing(gh, ana, what, sa
 @pytest.mark.parametrize("what, warns", [
     (dict(checks=[("lint", "failed", False), ("e2e", "failed", False)]), "2 checks failed: lint, e2e."),
     (dict(checks=[("e2e", "running", True)]), "1 check is still running: e2e."),
+    (dict(expected=["e2e"]), "1 required check has not started: e2e."),
     (dict(changes=["ben"]), "Ben asked for changes."),
     (dict(files=["src/a.js", "package.json"]), "It changes sensitive files: package.json."),
     (dict(size=(101, 20)), "It's big: 101 files, 20 lines."), (dict(size=(141, 9000)), "It's big: 141 files, 9,000 lines."),
