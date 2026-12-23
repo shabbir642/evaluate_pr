@@ -1,8 +1,8 @@
 """
 Approving, and merging, without a click: only PRs that people link to in the team's Slack channel.
 
-It is done in the name of people who have switched it on, for links posted since then, and under stricter rules than a
-click (see _held_back). What is posted is read from Slack, and how a PR stands from GitHub, at every look: a restart
+It is done in the name of everyone who has added a token and not switched it off, for links posted since then, and under
+stricter rules than a click (see _held_back). What is posted is read from Slack, and how a PR stands from GitHub, at every look: a restart
 loses nothing, and deleting the message takes the request back. How it went is said in the thread under the link.
 """
 import datetime
@@ -108,8 +108,8 @@ def changed():
 
 
 def switch(me, approve, merge):
-    """Turn it on or off for this person. It never covers what was posted before."""
-    if not db.run("""UPDATE {s}.people SET
+    """What this person wants. It never covers what was posted before."""
+    if not db.run("""UPDATE {s}.people SET chose_at = now(),
                        approve_since = CASE WHEN %(approve)s THEN coalesce(approve_since, now()) END,
                        merge_since = CASE WHEN %(merge)s THEN coalesce(merge_since, now()) END
                      WHERE github_id = %(id)s""", {"id": me["id"], "approve": approve, "merge": approve and merge}):
@@ -364,9 +364,15 @@ def state():
             "secondsAgo": _ended and round(time.time() - _ended)}
 
 
+def switches(me):
+    """What this person has on, and whether they said so themselves."""
+    on, merging, chose = db.row("SELECT approve_since, merge_since, chose_at FROM {s}.people WHERE github_id = %s",
+                                (me["id"],)) or (None, None, None)
+    return {"on": on is not None, "merge": merging is not None, "chosen": chose is not None, "channel": slack.channel()}
+
+
 def page(me):
     """This person's switches, the rules, and what is posted in the channel in repos they can see."""
-    on, merging = db.row("SELECT approve_since, merge_since FROM {s}.people WHERE github_id = %s", (me["id"],)) or (None, None)
     problem = None
     try:
         slack.posted()
@@ -375,9 +381,8 @@ def page(me):
     visible = {r["name"] for r in people.repos(me)["repos"]}
     posts = sorted(((key, post) for key, post in list(_posts.items()) if key[0] in visible),
                    key=lambda item: item[1].at, reverse=True)
-    return {"on": on is not None, "merge": merging is not None, "channel": slack.channel(), "problem": problem,
-            "rules": rules(), "posts": [
-                {"repo": repo, "number": number, "url": f"https://github.com/{github.org()}/{repo}/pull/{number}",
-                 "title": post.pr and post.pr["title"], "by": post.pr and post.pr["by"]["name"], "text": post.text,
-                 "at": datetime.datetime.fromtimestamp(post.at, datetime.timezone.utc)}
-                for (repo, number), post in posts]}
+    return {**switches(me), "problem": problem, "rules": rules(), "posts": [
+        {"repo": repo, "number": number, "url": f"https://github.com/{github.org()}/{repo}/pull/{number}",
+         "title": post.pr and post.pr["title"], "by": post.pr and post.pr["by"]["name"], "text": post.text,
+         "at": datetime.datetime.fromtimestamp(post.at, datetime.timezone.utc)}
+        for (repo, number), post in posts]}

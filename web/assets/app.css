@@ -115,7 +115,9 @@ input::placeholder { color: var(--lichen); }
   color: #6f3641;
 }
 .notice.soft { background: #f1ead9; color: #634b19; }
+.notice.calm { background: var(--track); color: inherit; }
 .notice .link { color: inherit; text-decoration-color: currentColor; }
+.choices { display: flex; flex-wrap: wrap; gap: 4px 22px; margin-top: 6px; }
 
 /* --- signed out --------------------------------------------------------------------- */
 

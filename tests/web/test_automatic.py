@@ -99,13 +99,72 @@ def done(gh):
 
 # --- when it approves -----------------------------------------------------------------
 
-def test_nothing_happens_until_someone_switches_it_on(gh, member, channel):
+ON, OFF = dict(on=True, merge=True), dict(on=False, merge=False)
+
+
+def switches(b):
+    s = b.get("/api/me").json["automatic"]
+    assert s.pop("channel") == "#approvals"
+    return s
+
+
+def test_nothing_happens_when_nobody_has_it_on(gh, member, channel):
     b = member(1, "ana", repo("api"))
+    b.send("POST", "/api/automatic", OFF)
+    channel.reads = 0
     gh.pr("api")
-    channel.post("api/1")
+    channel.post("api/1", ago=-1)
     channel.rounds(4)
-    assert gh.writes == [] and channel.reads == 0
+    assert gh.writes == [] and channel.reads == 0 and channel.replies == []
     assert b.get("/api/automatic").json["on"] is False and posts(b) == []
+
+
+def test_it_is_on_by_default_merging_included(gh, member, channel):
+    channel.rounds()                                                   # it has looked who has it on: nobody
+    b = member(1, "ana", repo("api"))
+    assert switches(b) == {**ON, "chosen": False}                      # so the page says so
+    older, p = gh.pr("api", 1), gh.pr("api", 2)
+    channel.post("api/1", ago=30)
+    channel.post("api/2", ago=-1)
+    channel.rounds(4)
+    assert done(gh) == [("ana", "reviews", 2, "v1"), ("ana", "merge", 2, "v1")] and (older.state, p.state) == ("OPEN", "MERGED")
+
+
+def restart():
+    """The next question to the database sets up its tables again, as after a deploy."""
+    db._ready = False
+    automatic._reload()
+
+
+@pytest.mark.parametrize("chosen", [OFF, dict(on=True, merge=False), ON])
+def test_what_someone_has_chosen_stays(gh, member, channel, chosen):
+    b = member(1, "ana", repo("api"))
+    assert b.send("POST", "/api/automatic", chosen).json["chosen"] is True
+    since = db.row("SELECT approve_since, merge_since FROM {s}.people")
+    restart()
+    assert switches(b) == {**chosen, "chosen": True}
+    b.send("POST", "/api/token", {"token": gh.token("ghp_new", 1, "ana", [repo("api")])})
+    assert switches(b) == {**chosen, "chosen": True} and db.row("SELECT approve_since, merge_since FROM {s}.people") == since
+
+
+@pytest.mark.parametrize("before, after", [("NULL, NULL", ON), ("now() - interval '1 day', NULL", dict(on=True, merge=False)), ("now() - interval '1 day', now() - interval '1 day'", ON)])
+def test_people_from_before_it_was_the_default(gh, member, channel, before, after):
+    b = member(1, "ana", repo("api"))
+    db.run("UPDATE {s}.people SET (approve_since, merge_since) = (" + before + ")")
+    old = db.row("SELECT approve_since, merge_since FROM {s}.people")
+    restart()
+    assert switches(b) == {**after, "chosen": False} and [p["login"] for p in automatic._on()] == ["ana"]
+    new = db.row("SELECT approve_since, merge_since FROM {s}.people")
+    assert new == old if old[0] else new[0] == new[1] > db.row("SELECT now() - interval '1 minute'")[0]
+
+
+def test_removing_the_token_forgets_the_choice_too(gh, member, channel):
+    b = member(1, "ana", repo("api"))
+    b.send("POST", "/api/automatic", OFF)
+    b.send("DELETE", "/api/token")
+    assert switches(b) == {**OFF, "chosen": False} and automatic._on() == []
+    b.send("POST", "/api/token", {"token": "ghp_ana"})
+    assert switches(b) == {**ON, "chosen": False}
 
 
 def test_a_posted_link_is_approved_once_it_stayed_green_for_a_minute(gh, ana, channel):
@@ -782,14 +841,13 @@ def test_how_slack_is_asked_to_write(monkeypatch):
 
 def test_without_slack_there_is_no_such_page(gh, member):
     b = member(1, "ana", repo("api"))
-    assert b.get("/api/me").json["automatic"] is False and b.get("/api/automatic").status_code == 404
+    assert b.get("/api/me").json["automatic"] is None and b.get("/api/automatic").status_code == 404
 
 
 def test_the_switches(gh, member, signed_in, channel):
     b = member(1, "ana", repo("api"))
     page = b.get("/api/automatic").json
-    assert b.get("/api/me").json["automatic"] is True
-    assert (page["on"], page["merge"], page["channel"], page["problem"]) == (False, False, "#approvals", None)
+    assert (page["on"], page["merge"], page["chosen"], page["channel"], page["problem"]) == (True, True, False, "#approvals", None)
     assert "It's at most 100 files and 8,000 lines." in page["rules"]
 
     def switch(on, merge, **more):

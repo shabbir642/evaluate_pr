@@ -1,14 +1,56 @@
-/* Automatic approval: the two switches, the rules, and what is posted in the Slack channel. */
+/* Automatic approval: the note that it is on, the switches, the rules, and what is posted in the Slack channel. */
 import { $, ago, api, el, link, say } from "./common.js";
 
 const EVERY = 30000;
 const switches = [$("#auto-on"), $("#auto-merge")];
+let mine = { chosen: true };       // this person's switches: the same object as in what /api/me said
 let again = null;
 let saving = false;
 
-function draw({ on, merge, channel, problem, rules, posts }) {
-  $("#auto-title").textContent = !on ? "Automatic approval is off" : merge ? "Automatic approval and merging are on" : "Automatic approval is on";
-  for (const name of document.querySelectorAll(".channel")) name.textContent = channel;
+const title = () => !mine.on ? "Automatic approval is off" : mine.merge ? "Automatic approval and merging are on" : "Automatic approval is on";
+
+/* --- on by default ---------------------------------------------------------------- */
+
+/** Says that it is on, until they have chosen. */
+function drawNote() {
+  $("#auto-note").hidden = mine.chosen || !mine.on;
+  $("#auto-note b").textContent = `${title()}.`;
+  $("#auto-note span").textContent = `When someone posts a PR link in ${mine.channel} and it meets every rule, it's approved ${mine.merge ? "and merged " : ""}in your name, without a click.`;
+  $("#auto-note .choices").hidden = false;
+}
+
+/** It is on by default: what /api/me says about it, or null when Slack isn't connected. */
+export function noteAutomatic(automatic) {
+  mine = automatic || { chosen: true };
+  drawNote();
+}
+
+async function choose(on) {
+  try {
+    draw(await api("/api/automatic", "POST", { on, merge: on && mine.merge }));
+    say("");
+  } catch (error) {
+    say(error.message);
+    return;
+  }
+  if (!on) {
+    $("#auto-note").hidden = false;
+    $("#auto-note span").textContent = "You can switch it on again under Automatic.";
+    $("#auto-note .choices").hidden = true;
+  }
+  $(".pages [aria-current]").focus();
+}
+
+$("#auto-keep").addEventListener("click", () => choose(true));
+$("#auto-stop").addEventListener("click", () => choose(false));
+window.addEventListener("hashchange", drawNote);
+
+/* --- the page ---------------------------------------------------------------------- */
+
+function draw({ on, merge, chosen, problem, rules, posts }) {
+  Object.assign(mine, { on, merge, chosen });
+  drawNote();
+  $("#auto-title").textContent = title();
   $("#auto-problem").textContent = problem && `${problem} Nothing is approved automatically until that works.`;
   $("#auto-problem").hidden = !problem;
   $("#auto-rules").replaceChildren(...rules.map((text) => el("li", { textContent: text })));

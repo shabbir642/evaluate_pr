@@ -29,10 +29,19 @@
 <main class="page">
   <p class="notice" id="notice" role="alert" hidden></p>
   <p class="notice soft" id="expiring" hidden><span></span> <button type="button" class="link">Replace it</button></p>
+  <section class="notice calm" id="auto-note" aria-label="Automatic approval" hidden>
+    <p role="status"><b></b> <span></span></p>
+    <p class="choices">
+      <button type="button" class="link" id="auto-keep">Keep it on</button>
+      <button type="button" class="link" id="auto-stop">Switch it off</button>
+      <a class="link" href="#automatic">See the rules</a>
+    </p>
+  </section>
 
   <section id="connect" aria-labelledby="connect-title" hidden>
     <h1 id="connect-title">Add your GitHub token</h1>
-    <p class="lede">It shows the repos you can reach, and approves in your own name when you say so.</p>
+    <p class="lede">It shows the repos you can reach, and lets you approve and merge in your own name.</p>
+    <p class="aside" id="connect-auto" hidden><b>It also switches on automatic approval and merging.</b> When someone posts a PR link in <span class="channel">Slack</span> and it meets every rule, it's approved and merged in your name, without a click. You can switch that off as soon as you're in.</p>
     <ol class="steps">
       <li>
         <a class="strong" href="https://github.com/settings/tokens/new?scopes=repo&amp;description=evaluate-pr" target="_blank" rel="noopener">Create a token on GitHub</a>
@@ -49,7 +58,7 @@
         </form>
       </li>
     </ol>
-    <p class="aside">It's stored encrypted, only used for what you do here, and you can remove it at any time.</p>
+    <p class="aside">It's stored encrypted, used for nothing but this site, and you can remove it at any time.</p>
     <button type="button" class="link" id="keep" hidden>Keep the current token</button>
   </section>
 
@@ -77,7 +86,7 @@
       <label class="switch"><input type="checkbox" role="switch" id="auto-on"> Approve for me</label>
       <label class="switch"><input type="checkbox" role="switch" id="auto-merge" disabled> Merge for me too, once it has all its approvals</label>
     </div>
-    <p class="aside">Only links posted after you switch it on count, and the bot replies under each of them in Slack. When several people have it on, they take turns, and a PR gets no more approvals than it needs. After a new push, the link has to be posted again.</p>
+    <p class="aside">Links posted before it was on for you don't count. The bot replies under each link in Slack. When several people have it on, they take turns, and a PR gets no more approvals than it needs. After a new push, the link has to be posted again.</p>
     <h2>Posted in <span class="channel">Slack</span> in the last day</h2>
     <ul class="history" id="auto-posts"></ul>
     <p class="empty" id="auto-empty">Nothing to show. PRs posted there appear here while someone has this on, with what happened to them.</p>

@@ -58,7 +58,9 @@ def add_token(me, token):
     sealed = crypto.seal(token, me["id"])
 
     def work(t):
-        t.run("""INSERT INTO {s}.people (github_id, login, name, avatar) VALUES (%s, %s, %s, %s)
+        # Approving and merging without a click is on for whoever is new here. The page says so, before and after.
+        t.run("""INSERT INTO {s}.people (github_id, login, name, avatar, approve_since, merge_since)
+                 VALUES (%s, %s, %s, %s, now(), now())
                  ON CONFLICT (github_id) DO UPDATE SET login = EXCLUDED.login, name = EXCLUDED.name,
                    avatar = EXCLUDED.avatar""", (me["id"], owner["login"], owner["name"], owner["avatar"]))
         t.run("""INSERT INTO {s}.tokens (github_id, sealed, last4, expires_at) VALUES (%s, %s, %s, %s)

@@ -43,11 +43,11 @@ name, and only where GitHub lets them.
 - People may approve their own code when another account raised the PR. The list and the history show it.
 - The history (table `actions`) keeps who approved or merged what, and the warnings they went ahead with. People see
   only the repos their own token can open.
-- Automatic approval (`web/automatic.py`) is off until someone switches it on for themselves. From then on, PR links that
-  people post in the team's Slack channel are approved in their name, under the rules shown next to the switch: into
-  `uat`, every check green for a minute, none of the engine's gate rules, and none of it their own code. Merging has its
-  own switch. Nothing else counts as asking: no review requests, no messages from apps, no replies in a thread. The bot
-  says how it went in the thread under each link.
+- Automatic approval (`web/automatic.py`) is on by default, merging included, for everyone who adds a token. The page
+  says so and has a button to switch it off. PR links that people post in the team's Slack channel are approved and
+  merged in their name, under the rules shown next to the switches: into `uat`, every check green for a minute, none of
+  the engine's gate rules, and none of it their own code. Nothing else counts as asking: no review requests, no
+  messages from apps, no replies in a thread. The bot says how it went in the thread under each link.
 - Tokens are stored encrypted. The key (`TOKEN_KEY`) exists only on the server, so the database alone opens none.
 - A token is accepted only from the account that is signed in, and only if it opens the org's private repos.
 - Signing in asks GitHub for no access. It only says who someone is.

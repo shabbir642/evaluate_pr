@@ -51,6 +51,11 @@ _DDL = [
     # Since when their approvals, and merges, happen without a click. Null: they don't.
     """ALTER TABLE {s}.people ADD COLUMN IF NOT EXISTS approve_since timestamptz,
                              ADD COLUMN IF NOT EXISTS merge_since timestamptz""",
+    # When they last said what they want of that. Null: not yet, so it is on by default, and the page tells them.
+    "ALTER TABLE {s}.people ADD COLUMN IF NOT EXISTS chose_at timestamptz",
+    # Whoever had added a token before it was on by default. In all others, one of the two is set.
+    """UPDATE {s}.people SET approve_since = now(), merge_since = now()
+       WHERE approve_since IS NULL AND chose_at IS NULL""",
     # The bot's latest reply under a PR link in Slack: which message has the link, and which one is the reply.
     """CREATE TABLE IF NOT EXISTS {s}.answers (
          posted text NOT NULL, repo text NOT NULL, number int NOT NULL,

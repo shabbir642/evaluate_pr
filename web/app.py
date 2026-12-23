@@ -155,9 +155,11 @@ def create_app():
     @app.get("/api/me")
     def me():
         token = people.token_info(g.me)
-        return jsonify(login=g.me["login"], name=g.me["name"], avatar=g.me["avatar"], automatic=slack.ready(), token=token and {
-            "last4": token["last4"], "problem": token["problem"],
-            "expiresAt": _iso(token["expiresAt"]), "addedAt": _iso(token["addedAt"])})
+        return jsonify(
+            login=g.me["login"], name=g.me["name"], avatar=g.me["avatar"],
+            automatic=automatic.switches(g.me) if slack.ready() else None,
+            token=token and {"last4": token["last4"], "problem": token["problem"],
+                             "expiresAt": _iso(token["expiresAt"]), "addedAt": _iso(token["addedAt"])})
 
     @app.post("/api/token")
     def add_token():

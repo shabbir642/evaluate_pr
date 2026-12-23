@@ -1,6 +1,6 @@
 /* The page around everything: who is signed in, their token, the repos, the history, and which of them is shown. */
 import { $, ago, api, day, el, link, say, toggle } from "./common.js";
-import { loadAutomatic } from "./automatic.js";
+import { loadAutomatic, noteAutomatic } from "./automatic.js";
 import { forgetPrs, loadPrs, openFromAddress } from "./prs.js";
 
 const ACCESS = { ADMIN: "Admin", MAINTAIN: "Maintain", WRITE: "Write", TRIAGE: "Triage", READ: "Read" };
@@ -32,6 +32,8 @@ function showToken(token) {
 function showConnect(canKeep) {
   for (const page of document.querySelectorAll("[data-page]")) page.hidden = true;
   $("#expiring").hidden = true;
+  $("#auto-note").hidden = true;
+  $("#connect-auto").hidden = !state.me.automatic || state.me.automatic.chosen;
   $("#connect").hidden = false;
   $("#keep").hidden = !canKeep;
   $("#token").value = "";
@@ -189,12 +191,14 @@ function render() {
   const ready = me.token && !me.token.problem;
   $(".pages").hidden = !ready;
   $('.pages [href="#automatic"]').hidden = !me.automatic;
+  for (const name of document.querySelectorAll(".channel")) name.textContent = me.automatic ? me.automatic.channel : "Slack";
   say(me.token && me.token.problem);
   if (!ready) {
     showConnect(false);
     return;
   }
   showToken(me.token);
+  noteAutomatic(me.automatic);
   route();
 }
 
