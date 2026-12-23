@@ -1,4 +1,5 @@
 """Approving without a click: only PRs that people link to in the Slack channel."""
+import os
 import time
 
 import prboard
@@ -14,6 +15,7 @@ class Channel:
 
     def __init__(self):
         self.messages, self.reads, self.error, self.ahead = [], 0, None, 0.0
+        self.replies, self.tries, self.refuses = [], 0, False
 
     def time(self):
         return time.time() + self.ahead
@@ -31,6 +33,25 @@ class Channel:
         found, start = [m for m in reversed(self.messages) if float(m["ts"]) >= oldest], int(cursor or 0)
         return {"messages": found[start:start + 2], "response_metadata": {"next_cursor": str(start + 2) if start + 2 < len(found) else ""}}
 
+    def call(self, method, write):
+        """Slack takes what the bot writes."""
+        self.tries += 1
+        if self.refuses:
+            raise slack.Problem("Slack says: no.")
+        assert write["channel"] == "C1"
+        if method == "chat.postMessage":
+            assert write["unfurl_links"] is False
+            self.replies.append({"ts": f"r{len(self.replies) + 1}", "thread": write["thread_ts"], "text": write["text"], "changed": 0})
+            return self.replies[-1]
+        assert method == "chat.update"
+        mine = next(r for r in self.replies if r["ts"] == write["ts"])
+        mine.update(text=write["text"], changed=mine["changed"] + 1)
+        return mine
+
+    def said(self):
+        """The replies without their link."""
+        return [r["text"].rpartition(" <")[0] for r in self.replies]
+
     def rounds(self, n=1):
         """n rounds, a minute apart."""
         for _ in range(n):
@@ -44,6 +65,7 @@ def channel(monkeypatch):
     for name, value in (("SLACK_BOT_TOKEN", "xoxb-test"), ("SLACK_CHANNEL", "C1"), ("SLACK_CHANNEL_NAME", "#approvals")):
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(slack, "_history", c.history)
+    monkeypatch.setattr(slack, "_call", c.call)
     monkeypatch.setattr(slack, "time", c)
     monkeypatch.setattr(automatic, "time", c)
     return c
@@ -95,7 +117,7 @@ def test_a_posted_link_is_approved_once_it_stayed_green_for_a_minute(gh, ana, ch
     assert gh.writes == [("ana", "reviews", "api", 1, {"event": "APPROVE", "commit_id": "v1"})]
     assert said(ana) == "Approved in the name of ana."
     channel.rounds(10)
-    assert len(gh.writes) == 1 and said(ana) == "Approved by Ana."
+    assert len(gh.writes) == 1 and said(ana) == "Approved in the name of Ana."
     h = ana.get("/api/history").json["items"]
     assert [(a["login"], a["kind"], a["number"], a["how"], a["despite"]) for a in h] == [("ana", "approve", 1, "automatic", [])]
 
@@ -201,7 +223,7 @@ def test_never_in_the_name_of_someone_who_wrote_any_of_it_or_may_not(gh, ana, ch
     p = gh.pr(**{"repo": "api", **what})
     channel.post(f"{p.repo}/1")
     channel.rounds(7)
-    assert gh.writes == [] and said(ana) == "It needs 1 more approval, and nobody who has this on can give one."
+    assert gh.writes == [] and said(ana) == "It needs 1 approval, and nobody with automatic approval on can give one."
 
 
 # --- what counts as asking ------------------------------------------------------------
@@ -283,7 +305,7 @@ def test_people_take_turns_and_stop_when_it_has_enough(gh, member, channel):
     channel.rounds(4)
     two = [who for who, _, number, _ in done(gh) if number == 4]
     assert len(two) == len(set(two)) == 2 and len(gh.writes) == 5
-    assert said(b).startswith("Approved by ")
+    assert said(b).startswith("Approved in the name of ")
 
 
 def test_an_approval_that_only_its_author_gave_is_not_enough(gh, ana, channel):
@@ -355,8 +377,8 @@ def test_not_while_they_are_clicking(gh, ana, channel):
     channel.rounds()
     with prs.one_at_a_time((1, "api", 1)):
         channel.rounds(2)
-    assert gh.writes == []
-    channel.rounds(8)
+    assert gh.writes == [] and channel.replies == []
+    channel.rounds()
     assert len(gh.writes) == 1
 
 
@@ -377,7 +399,7 @@ def test_it_merges_what_is_approved(gh, member, channel):
     assert p.state == "OPEN"
     channel.rounds()
     assert p.state == "MERGED" and gh.writes[1] == ("ana", "merge", "api", 1, {"merge_method": "merge", "sha": "v1"})
-    assert said(b) == "Merged in the name of ana."
+    assert said(b) == "Approved in the name of Ana. Merged in the name of ana."
     channel.rounds(7)
     assert len(gh.writes) == 2
     assert [(a["kind"], a["how"]) for a in b.get("/api/history").json["items"]] == [("merge", "automatic"), ("approve", "automatic")]
@@ -388,7 +410,8 @@ def test_it_waits_for_approvals_nobody_can_give_automatically(gh, member, channe
     p = gh.pr("api", needed=2)
     channel.post("api/1")
     channel.rounds(8)
-    assert done(gh) == [("ana", "reviews", 1, "v1")] and said(b) == "It needs 1 more approval, and nobody who has this on can give one."
+    assert done(gh) == [("ana", "reviews", 1, "v1")] and said(b) == (
+        "Approved in the name of Ana. It needs 1 more approval, and nobody else with automatic approval on can give one.")
     p.approvals.append(("ben", "v1"))
     channel.rounds(6)
     assert p.state == "MERGED"
@@ -451,6 +474,161 @@ def test_what_changes_between_the_last_two_looks_is_not_merged(gh, member, chann
     assert gh.writes == [] and says in said(b)
 
 
+# --- replying in Slack ----------------------------------------------------------------
+
+OK, HELD, SOON = "\u2705 ", "\u23f8\ufe0f ", "\u23f3 "
+
+
+def test_it_replies_in_the_thread_under_the_link(gh, ana, channel):
+    gh.pr("api", needed=2)
+    message = channel.post("api/1")
+    channel.rounds()
+    assert channel.replies == []
+    channel.rounds()
+    link = f"<{os.environ['PUBLIC_URL']}/#prs/api/1|Open it on Evaluate PR>"
+    assert channel.replies == [{"ts": "r1", "thread": message["ts"], "text": f"{OK}Approved in the name of ana. {link}", "changed": 0}]
+    channel.rounds(12)
+    assert channel.said() == [f"{OK}Approved in the name of Ana. It needs 1 more approval, and nobody else with automatic approval on can give one."]
+    assert channel.replies[0]["changed"] == 1
+
+
+def test_waiting_is_said_first_and_the_outcome_in_a_new_reply(gh, ana, channel):
+    p = gh.pr("api", checks=[("build", "running", True), ("lint", "running", False)])
+    channel.post("api/1")
+    channel.rounds()
+    assert channel.said() == [f"{SOON}2 checks are still running: build, lint."]
+    p.checks[1] = ("lint", "passed", False)
+    channel.rounds()
+    assert channel.said() == [f"{SOON}1 check is still running: build."]
+    p.checks[0] = ("build", "failed", True)
+    channel.rounds()
+    assert channel.said()[1:] == [f"{HELD}Not approved automatically. 1 check failed: build."]
+    p.checks[0] = ("build", "running", True)                       # someone starts it again
+    channel.rounds(6)
+    assert len(channel.replies) == 2 and "still running" in said(ana)
+    p.checks[0] = ("build", "passed", True)
+    channel.rounds(4)
+    assert channel.said()[2:] == [f"{OK}Approved in the name of Ana."]
+
+
+def test_a_failed_check_is_not_waited_for(gh, ana, channel):
+    gh.pr("api", checks=[("build", "running", True), ("lint", "failed", False)])
+    channel.post("api/1")
+    channel.rounds()
+    assert channel.said() == [f"{HELD}Not approved automatically. 1 check failed: lint. 1 check is still running: build."]
+
+
+def test_a_restart_repeats_no_reply(gh, ana, channel):
+    gh.pr("api", needed=2)
+    gh.pr("api", 2, base="master")
+    channel.post("api/1")
+    channel.post("api/2")
+    channel.rounds(8)
+    assert len(channel.replies) == 2
+    before = [dict(r) for r in channel.replies]
+    automatic._posts.clear()
+    automatic._reload()
+    channel.rounds(8)
+    assert channel.replies == before and "in the name of Ana" in " ".join(p["text"] for p in posts(ana))
+
+
+@pytest.mark.parametrize("what, ago", [(dict(state="MERGED"), 30), (dict(state="CLOSED"), 30), (dict(), 600), (dict(status="UNKNOWN"), 30)])
+def test_when_there_is_nothing_to_say(gh, ana, channel, what, ago):
+    gh.pr("api", **what)
+    channel.post("api/1", ago=ago)
+    channel.rounds(8)
+    assert channel.replies == []
+
+
+def test_checks_get_time_to_start(gh, ana, channel):
+    p = gh.pr("api", checks=[])
+    channel.post("api/1")
+    channel.rounds()
+    assert channel.replies == [] and said(ana) == "No checks have started on it yet."
+    p.checks = [("build", "passed", True)]
+    channel.rounds(2)
+    assert channel.said() == [f"{OK}Approved in the name of ana."]
+    gh.pr("api", 2, checks=[])
+    channel.post("api/2", ago=-60)
+    channel.rounds(4)
+    assert channel.said()[1:] == [f"{HELD}Not approved automatically. No checks ran on it."]
+
+
+def test_the_name_of_a_file_cant_call_everyone(gh, ana, channel):
+    gh.pr("api", files=["<!channel>&/package.json"])
+    channel.post("api/1")
+    channel.rounds()
+    assert "files: &lt;!channel&gt;&amp;/package.json. <https://" in channel.replies[0]["text"]
+
+
+def test_several_links_in_one_message(gh, ana, channel):
+    gh.pr("api")
+    gh.pr("api", 2, base="master")
+    message = channel.post("api/1", "api/2")
+    channel.rounds(2)
+    assert sorted(channel.said()) == [f"{HELD}api #2: Not approved automatically. It goes into master, not uat.", f"{OK}api #1: Approved in the name of ana."]
+    assert {r["thread"] for r in channel.replies} == {message["ts"]}
+
+
+def test_a_link_from_a_thread_that_was_also_sent_to_the_channel(gh, ana, channel):
+    gh.pr("api")
+    channel.post("api/1", subtype="thread_broadcast", thread_ts="12.345600")
+    channel.rounds(2)
+    assert [r["thread"] for r in channel.replies] == ["12.345600"]
+
+
+def test_a_link_that_is_posted_again_gets_its_own_reply(gh, ana, channel):
+    p = gh.pr("api", needed=2)
+    first = channel.post("api/1")
+    channel.rounds(3)
+    p.push("v2")
+    channel.rounds(8)
+    assert channel.said()[1:] == [f"{HELD}The approval it got no longer counts. Post the link again for a new one."]
+    second = channel.post("api/1", ago=-660)
+    channel.rounds(4)
+    assert [r["thread"] for r in channel.replies] == [first["ts"], first["ts"], second["ts"]] and channel.said()[2].startswith(f"{OK}Approved in the name of")
+
+
+def test_who_approved_it(gh, member, channel):
+    b = on(member(1, "ana", repo("api")))
+    p = gh.pr("api", needed=3, approvals=[("ben", "v1"), ("old", "v0")])
+    channel.post("api/1")
+    channel.rounds(9)
+    assert said(b).startswith("Approved in the name of Ana and by Ben. It needs 1 more approval,")
+    p.approvals.append(("cy", "v1"))
+    channel.rounds(6)
+    assert said(b) == "Approved in the name of Ana and by Ben, Cy."
+
+
+@pytest.mark.parametrize("merge, says", [
+    (True, f"{HELD}Approved by Ben. Not merged automatically. It changes sensitive files: package.json."), (False, f"{OK}Approved by Ben.")])
+def test_what_people_have_approved_with_a_click(gh, member, channel, merge, says):
+    on(member(1, "ana", repo("api")), merge=merge)
+    gh.pr("api", approvals=[("ben", "v1")], files=["package.json"])
+    channel.post("api/1")
+    channel.rounds(7)
+    assert gh.writes == [] and channel.said() == [says]
+
+
+def test_slack_not_taking_a_reply_stops_nothing(gh, ana, channel):
+    gh.pr("api")
+    channel.post("api/1")
+    channel.refuses = True
+    channel.rounds(4)
+    assert len(gh.writes) == 1 and channel.replies == []
+    channel.refuses = False
+    channel.rounds()
+    assert channel.said() == [f"{OK}Approved in the name of Ana."]
+
+
+def test_a_reply_that_slack_keeps_refusing_is_dropped(gh, ana, channel):
+    gh.pr("api", base="master")
+    channel.post("api/1")
+    channel.refuses = True
+    channel.rounds(12)
+    assert channel.tries == 3
+
+
 # --- when something is down -----------------------------------------------------------
 
 def test_github_not_answering_is_waited_out(gh, ana, channel):
@@ -458,10 +636,27 @@ def test_github_not_answering_is_waited_out(gh, ana, channel):
     channel.post("api/1")
     gh.down = 502
     channel.rounds(3)
-    assert gh.writes == [] and said(ana) == "Nobody who has this on can open it right now."
+    assert gh.writes == [] and said(ana) == "It couldn't be read just now. The next try is in a minute." and channel.replies == []
     gh.down = None
-    channel.rounds(7)
+    channel.rounds(2)
     assert len(gh.writes) == 1
+
+
+def test_github_not_answering_for_a_moment_costs_a_minute(gh, ana, channel):
+    gh.pr("api")
+    channel.post("api/1")
+    channel.rounds()
+    gh.down = 502
+    channel.rounds()
+    gh.down = None
+    channel.rounds()
+    assert len(gh.writes) == 1
+
+
+def test_a_pr_that_nobody_can_open(gh, ana, channel):
+    channel.post("secret/1")
+    channel.rounds(2)
+    assert channel.said() == ["\u23f8\ufe0f Nobody with automatic approval on can open it."]
 
 
 def test_a_token_that_github_no_longer_takes(gh, member, channel):
@@ -484,6 +679,18 @@ def test_when_github_keeps_refusing_it_gives_up(gh, ana, channel):
     channel.rounds(40)
     assert db.row("SELECT count(*), count(*) FILTER (WHERE done) FROM {s}.actions") == (3, 0)
     assert said(ana) == "GitHub refused it 3 times. Try it with a click." and ana.get("/api/history").json["items"] == []
+
+
+@pytest.mark.parametrize("what", ["reviews", "merge"])
+def test_what_may_or_may_not_have_gone_through_is_looked_at_again(gh, member, channel, what):
+    on(member(1, "ana", repo("api")), merge=True)
+    p = gh.pr("api", approvals=[("ben", "v1")] if what == "merge" else [])
+    gh.broken[what] = [502]
+    channel.post("api/1")
+    channel.rounds(2)
+    assert db.row("SELECT done FROM {s}.actions") == (False,) and channel.replies == []
+    channel.rounds(3)
+    assert p.state == "MERGED" and channel.said()[-1].startswith(OK)
 
 
 def test_slack_not_answering(gh, ana, channel):
@@ -553,6 +760,22 @@ def test_what_slack_says_in_words(monkeypatch, answer, says):
     with pytest.raises(slack.Problem) as e:
         slack.posted()
     assert says in str(e.value) and "xoxb" not in str(e.value)
+
+
+def test_how_slack_is_asked_to_write(monkeypatch):
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
+    monkeypatch.setenv("SLACK_CHANNEL", "C1")
+    asked = []
+
+    def request(url, headers, method, data, timeout):
+        asked.append((url.rstrip("?"), headers["Authorization"], method, data))
+        return {"ok": True, "ts": "2.0"}, {}
+    monkeypatch.setattr(prboard, "_request", request)
+    assert slack.reply("1.0", "hi") == slack.reply("1.0", "hello", "2.0") == "2.0"
+    assert asked == [
+        ("https://slack.com/api/chat.postMessage", "Bearer xoxb-test", "POST",
+         {"channel": "C1", "text": "hi", "thread_ts": "1.0", "unfurl_links": False, "unfurl_media": False}),
+        ("https://slack.com/api/chat.update", "Bearer xoxb-test", "POST", {"channel": "C1", "text": "hello", "ts": "2.0"})]
 
 
 # --- the page -------------------------------------------------------------------------

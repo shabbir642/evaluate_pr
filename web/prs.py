@@ -32,6 +32,7 @@ _lists = {}                # github id -> _List
 _approvers = {}            # (github id, repo) -> (when, people)
 _acting = set()            # (github id, repo, number) being approved or merged right now
 
+NOT_THERE = "That PR doesn't exist, or your token can't see it."
 UNCLEAR = "GitHub didn't answer, so it may or may not have gone through. Check the PR on GitHub before trying again."
 
 
@@ -433,7 +434,7 @@ def read(me, token, repo, number, who=True):
         if e.status == 401:
             raise Refused(people.token_rejected(me["id"], token))
         if "Could not resolve to" in e.message:
-            raise Refused("That PR doesn't exist, or your token can't see it.")
+            raise Refused(NOT_THERE)
         log.warning("one PR: %s %s", e.status, e.message[:200])
         raise Refused(people.BUSY)
     return _details(me, permission, {**node, "repo": repo}, others.result() if others else [])

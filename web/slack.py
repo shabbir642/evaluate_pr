@@ -1,4 +1,4 @@
-"""PR links people post in the team's Slack channel, read with the token of the Evaluate PR bot, which has to be in it."""
+"""PR links that people post in the team's Slack channel, and replies under them, both as the Evaluate PR bot."""
 import os
 import threading
 import time
@@ -27,7 +27,7 @@ _PROBLEMS = {
 
 
 class Problem(Exception):
-    """Slack didn't tell us what was posted; the text is shown to people."""
+    """Slack didn't do what we asked; the text is shown to people."""
 
 
 def ready():
@@ -38,13 +38,13 @@ def channel():
     return os.environ.get("SLACK_CHANNEL_NAME") or "the Slack channel"
 
 
-def _history(oldest, cursor):
-    query = urllib.parse.urlencode({"channel": os.environ["SLACK_CHANNEL"], "oldest": f"{oldest:.6f}",
-                                    "limit": 200, "cursor": cursor})
+def _call(method, write=None, **query):
+    """Ask Slack something, or with `write` have it written."""
     try:
         got, _ = prboard._request(
-            f"https://slack.com/api/conversations.history?{query}",
-            {"Authorization": f"Bearer {os.environ['SLACK_BOT_TOKEN']}", "User-Agent": "evaluate-pr"}, timeout=15)
+            f"https://slack.com/api/{method}?{urllib.parse.urlencode(query)}",
+            {"Authorization": f"Bearer {os.environ['SLACK_BOT_TOKEN']}", "User-Agent": "evaluate-pr"},
+            method="POST" if write else "GET", data=write, timeout=15)
     except (ApiError, ValueError):
         raise Problem("Slack isn't answering right now.") from None
     if not got.get("ok"):
@@ -52,11 +52,29 @@ def _history(oldest, cursor):
     return got
 
 
+def _history(oldest, cursor):
+    return _call("conversations.history", channel=os.environ["SLACK_CHANNEL"], oldest=f"{oldest:.6f}",
+                 limit=200, cursor=cursor)
+
+
+def reply(thread, text, change=None):
+    """Write in a thread, or change what we wrote there before. Returns the id of the message."""
+    message = {"channel": os.environ["SLACK_CHANNEL"], "text": text}
+    if change:
+        return _call("chat.update", {**message, "ts": change})["ts"]
+    return _call("chat.postMessage", {**message, "thread_ts": thread, "unfurl_links": False, "unfurl_media": False})["ts"]
+
+
+def plain(text):
+    """Text as it is: in what a PR or a check is called, <!channel> must not call everyone."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def posted():
     """
-    {(repo, number): when} for the org's PRs that people linked to in the channel in
-    the last HOURS hours; the last time, when it was more than once. Apps don't count,
-    and neither do replies in a thread.
+    {(repo, number): (when, the thread to reply in)} for the org's PRs that people
+    linked to in the channel in the last HOURS hours; the last time, when it was more
+    than once. Apps don't count, and neither do replies in a thread.
     """
     with _lock:
         now = time.time()
@@ -69,7 +87,8 @@ def posted():
                         continue
                     for owner, repo, number in prboard.GITHUB_PR_URL_RE.findall(m.get("text") or ""):
                         if owner.lower() == github.org().lower():
-                            links[repo, int(number)] = max(links.get((repo, int(number)), 0.0), float(m["ts"]))
+                            key, this = (repo, int(number)), (float(m["ts"]), m.get("thread_ts") or m["ts"])
+                            links[key] = max(links.get(key, this), this)
                 cursor = (got.get("response_metadata") or {}).get("next_cursor")
                 if not cursor:
                     break

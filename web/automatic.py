@@ -3,7 +3,7 @@ Approving, and merging, without a click: only PRs that people link to in the tea
 
 It is done in the name of people who have switched it on, for links posted since then, and under stricter rules than a
 click (see _held_back). What is posted is read from Slack, and how a PR stands from GitHub, at every look: a restart
-loses nothing, and deleting the message takes the request back.
+loses nothing, and deleting the message takes the request back. How it went is said in the thread under the link.
 """
 import datetime
 import fnmatch
@@ -23,7 +23,11 @@ BASE = "uat"
 EVERY = 60                 # seconds between two rounds
 _LATER = 300               # until the next look at a PR that something else than a running check keeps back
 _STEADY = 50               # seconds the checks have to stay green: one job can be done before the next one starts
-_TRIES = 3                 # per person and post, when GitHub keeps refusing
+_TRIES = 3                 # per person and post, when GitHub keeps refusing; and per reply, when Slack does
+_FRESH = 120               # a link is often posted right after its PR was raised, before the checks have started
+
+DONE, STOP, WAIT = "\u2705", "\u23f8\ufe0f", "\u23f3"          # how a reply starts: approved; it needs a person; wait
+_AGAIN = "It couldn't be read just now. The next try is in a minute."
 
 _lock = threading.Lock()
 _wake = threading.Event()
@@ -60,11 +64,14 @@ def rules():
 class _Post:
     """A PR that is linked to in the channel, and how far it is."""
 
-    def __init__(self, at):
-        self.at = at               # when it was posted
+    def __init__(self, at, thread):
+        self.at, self.thread = at, thread        # when it was posted, and where to reply
         self.due = 0.0             # when to look at it again; None: it is finished
         self.green = None          # (version, since when all its checks are green)
-        self.pr, self.text = None, "Not looked at yet."
+        self.pr, self.text, self.sign = None, "Not looked at yet.", None         # sign: None, when it isn't worth a reply
+        self.ours = None           # {(login, version)} approved here without a click
+        self.answer = None         # our latest reply: (sign, text, its id)
+        self.failed = None, 0      # what couldn't be said, and how often
 
 
 # --- who has it on ------------------------------------------------------------------------
@@ -128,29 +135,33 @@ def _warnings(pr, kind):
 
 
 def _held_back(pr, post):
-    """Why this PR may not be approved or merged without a click, and in how many seconds to look again; or None."""
+    """Why this PR may not be approved or merged without a click, when to look again, and the sign; or None."""
     checks, green, post.green = pr["checks"], post.green, None
     if pr["state"] != "open":
-        return pr["you"]["cannotApprove"], None
+        return pr["you"]["cannotApprove"], None, None
     if pr["draft"]:
-        return pr["you"]["cannotApprove"], _LATER
+        return pr["you"]["cannotApprove"], _LATER, STOP
     if pr["base"] != BASE:
-        return f"It goes into {pr['base']}, not {BASE}.", _LATER
+        return f"It goes into {pr['base']}, not {BASE}.", _LATER, STOP
     against, _ = _warnings(pr, "approve")
     if against:
-        return " ".join(against), EVERY if checks["running"] or checks["missing"] else _LATER
+        only_wait = against == prs.check_warnings({**checks, "failed": []})
+        return " ".join(against), EVERY if checks["running"] or checks["missing"] else _LATER, WAIT if only_wait else STOP
     if pr["conflict"]:
-        return f"It conflicts with {BASE}.", _LATER
+        return f"It conflicts with {BASE}.", _LATER, STOP
+    if not checks["passed"] and checks["failed"]:
+        return "None of its checks passed.", _LATER, STOP
     if not checks["passed"]:
-        return "None of its checks passed." if checks["failed"] else "No checks ran on it.", _LATER
+        fresh = time.time() - post.at < _FRESH
+        return ("No checks have started on it yet.", EVERY, None) if fresh else ("No checks ran on it.", _LATER, STOP)
     if checks["state"] != "passed" and (checks["unlisted"] or not checks["failed"]):
-        return "GitHub says that not all of its checks passed.", _LATER      # one that it doesn't list
+        return "GitHub says that not all of its checks passed.", _LATER, STOP      # one that it doesn't list
     if pr["settling"]:
-        return "GitHub is still working out whether it can be merged.", EVERY
+        return "GitHub is still working out whether it can be merged.", EVERY, None
     version, since = green if green and green[0] == pr["head"] else (pr["head"], time.time())
     post.green = version, since
     if time.time() - since < _STEADY:
-        return "All its checks passed. It's next, unless another one starts within a minute.", EVERY
+        return "All its checks passed. It's next, unless another one starts within a minute.", EVERY, None
     return None
 
 
@@ -159,6 +170,24 @@ def _missing(pr):
     given = sum(p["latest"] and p["counts"] and not p["ownCode"] for p in pr["approvals"]["given"])
     short = max(pr["approvals"]["needed"] or 0, 1) - given
     return max(short, 1 if pr["approval"] == "needed" else 0)
+
+
+def _approved(pr, post):
+    """Who has approved the latest version, and in whose name that was done here; "" when nobody has."""
+    given = [p for p in pr["approvals"]["given"] if p["latest"]]
+    ours = [p["name"] for p in given if (p["login"], pr["head"]) in post.ours]
+    clicked = [p["name"] for p in given if (p["login"], pr["head"]) not in post.ours]
+    parts = [f"in the name of {prs._names(ours)}"] if ours else []
+    parts += [f"by {prs._names(clicked)}"] if clicked else []
+    return f"Approved {' and '.join(parts)}." if parts else ""
+
+
+def _told(held, approved):
+    """What keeps it back, in full; `approved` says by whom, when only merging is left."""
+    text, wait, sign = held
+    if sign == STOP:
+        text = f"{approved} Not merged automatically. {text}" if approved else f"Not approved automatically. {text}"
+    return text, wait, sign
 
 
 def _go(me, kind, pr, post, notes):
@@ -183,10 +212,12 @@ def _go(me, kind, pr, post, notes):
 
 def _look(key, post):
     """
-    One look at a PR, which approves or merges it when it's time. Returns what the page
-    says about it, and in how many seconds to look again (None: there is no more to do).
+    One look at a PR, which approves or merges it when it's time. Returns what to say about it, in how many
+    seconds to look again (None: there is no more to do), and the sign for the reply (None: nothing to reply yet).
     """
-    pr, held, gave, notes = None, None, [], []
+    if post.ours is None:
+        _recall(key, post)
+    pr, held, gave, notes, passing = None, None, False, [], False
     for me in _turns("approve", post):
         try:
             with prs.one_at_a_time((me["id"], *key)):
@@ -195,38 +226,88 @@ def _look(key, post):
                 if held or not _missing(pr):
                     break
                 if not pr["you"]["wroteSome"] and not pr["you"]["cannotApprove"] and _go(me, "approve", pr, post, notes):
-                    _last[me["id"]] = time.time()
-                    gave.append(me["name"])
-        except Refused:            # GitHub isn't answering or no longer takes their token, or they are clicking right now
+                    gave, _last[me["id"]] = True, time.time()
+                    post.ours.add((me["login"], pr["head"]))
+                    pr["approvals"]["given"].append({"login": me["login"], "name": me["name"], "latest": True,
+                                                     "ownCode": False, "counts": True})
+        except Refused as e:       # GitHub isn't answering or no longer takes their token, or they are clicking right now
             _reload()
-    if gave:
-        return f"Approved in the name of {' and '.join(gave)}.", EVERY
-    if held:
-        return held
+            passing = passing or str(e) != prs.NOT_THERE
     if pr is None:
-        return "Nobody who has this on can open it right now.", _LATER
-    if _missing(pr):
-        return notes[0] if notes else (f"It needs {prs._count(_missing(pr), 'more approval')}, and nobody who has this on "
-                                       "can give one."), _LATER
+        return (_AGAIN, EVERY, None) if passing else (
+            "Nobody with automatic approval on can open it.", _LATER, STOP)
+    approved = _approved(pr, post)
+    if gave:
+        return approved, EVERY, DONE
+    if pr["state"] != "open":
+        return held
+    missing, merging = _missing(pr), _turns("merge", post)
+    if not missing and not merging:
+        return approved, None, DONE
+    if held:
+        return _told(held, "" if missing else approved)
+    if missing and (notes or passing):
+        text = notes[0] if notes else _AGAIN
+        return (text, EVERY, None) if text in (_AGAIN, prs.UNCLEAR) else (text, _LATER, STOP)
+    if missing:
+        needs = f"It needs {prs._count(missing, 'more approval' if approved else 'approval')}, and nobody"
+        return (f"{approved} {needs} else with automatic approval on can give one." if approved else
+                f"{needs} with automatic approval on can give one."), _LATER, DONE if approved else STOP
 
-    approved = f"Approved by {prs._names(p['name'] for p in pr['approvals']['given'] if p['latest'])}."
-    merging = _turns("merge", post)
-    if not merging:
-        return approved, None
     for me in merging:
         try:
             with prs.one_at_a_time((me["id"], *key)):
                 pr = post.pr = prs.read(me, me["token"], *key, who=False)
                 held = _held_back(pr, post)
                 if held:
-                    return held
+                    return _told(held, _approved(pr, post))
                 against = [pr["you"]["cannotMerge"]] if pr["you"]["cannotMerge"] else _warnings(pr, "merge")[0]
                 notes += against
                 if not against and _go(me, "merge", pr, post, notes):
-                    return f"Merged in the name of {me['name']}.", None
+                    return f"{approved} Merged in the name of {me['name']}.", None, DONE
         except Refused:
             _reload()
-    return " ".join([approved, *notes[:1]]), _LATER
+            passing = True
+    if prs.UNCLEAR in notes or (passing and not notes):
+        return _AGAIN, EVERY, None
+    return " ".join([approved, *notes[:1]]), _LATER, DONE
+
+
+# --- replying in Slack --------------------------------------------------------------------
+
+def _recall(key, post):
+    """What a restart made us forget: in whose name it was approved here, and what the bot has replied."""
+    post.answer = db.row("SELECT sign, text, reply FROM {s}.answers WHERE posted = %s AND repo = %s AND number = %s",
+                         (f"{post.at:.6f}", *key))
+    post.ours = set(db.rows("""SELECT login, sha FROM {s}.actions WHERE kind = 'approve' AND how = 'automatic' AND done
+                               AND repo = %s AND number = %s""", key))
+
+
+def _reply(key, post, alone):
+    """
+    Say under the link how it stands. A new reply tells whoever posted it that something has happened; when only the
+    words have changed, the last one is changed. Waiting is said only as long as nothing else has been.
+    """
+    now, before = (post.sign, post.text), post.answer
+    if not post.sign or (before and (before[:2] == now or (post.sign == WAIT and before[0] != WAIT))):
+        return
+    tries = post.failed[1] if post.failed[0] == now else 0
+    if tries >= _TRIES:
+        return
+    (repo, number), which = key, "" if alone else f"{key[0]} #{key[1]}: "
+    try:
+        reply = slack.reply(post.thread, f"{post.sign} {which}{slack.plain(post.text)} "
+                            f"<{os.environ['PUBLIC_URL']}/#prs/{repo}/{number}|Open it on Evaluate PR>",
+                            before[2] if before and before[0] == post.sign else None)
+    except slack.Problem as e:
+        post.failed = now, tries + 1
+        log.warning("automatic: no reply about %s #%d: %s", repo, number, e)
+        return
+    post.answer = (*now, reply)
+    db.run("""INSERT INTO {s}.answers (posted, repo, number, sign, text, reply) VALUES (%s, %s, %s, %s, %s, %s)
+              ON CONFLICT (posted, repo, number)
+              DO UPDATE SET sign = EXCLUDED.sign, text = EXCLUDED.text, reply = EXCLUDED.reply""",
+           (f"{post.at:.6f}", repo, number, *post.answer))
 
 
 # --- all of them --------------------------------------------------------------------------
@@ -239,21 +320,24 @@ def look_around():
     posted = slack.posted()
     for key in set(_posts) - set(posted):
         del _posts[key]
-    for key, at in sorted(posted.items(), key=lambda item: item[1]):
+    for key, (at, thread) in sorted(posted.items(), key=lambda item: item[1]):
         post = _posts.get(key)
         if post is None or post.at != at:
-            post = _posts[key] = _Post(at)
-        if post.due is None or time.time() < post.due:
-            continue
-        if not _turns("approve", post):
-            post.text = "Posted before anyone had this on."
-            continue
+            post = _posts[key] = _Post(at, thread)
+        if post.due is not None and time.time() >= post.due:
+            if not _turns("approve", post):
+                post.text, post.sign = "Posted before anyone had this on.", None
+                continue
+            try:
+                post.text, wait, post.sign = _look(key, post)
+            except Exception:
+                log.exception("automatic")
+                post.text, wait, post.sign = "Something went wrong here. The next try is in a few minutes.", _LATER, None
+            post.due = wait and time.time() + wait
         try:
-            post.text, wait = _look(key, post)
+            _reply(key, post, alone=[a for a, _ in posted.values()].count(at) == 1)
         except Exception:
             log.exception("automatic")
-            post.text, wait = "Something went wrong here. It's tried again in a few minutes.", _LATER
-        post.due = wait and time.time() + wait
 
 
 def _loop():

@@ -51,6 +51,11 @@ _DDL = [
     # Since when their approvals, and merges, happen without a click. Null: they don't.
     """ALTER TABLE {s}.people ADD COLUMN IF NOT EXISTS approve_since timestamptz,
                              ADD COLUMN IF NOT EXISTS merge_since timestamptz""",
+    # The bot's latest reply under a PR link in Slack: which message has the link, and which one is the reply.
+    """CREATE TABLE IF NOT EXISTS {s}.answers (
+         posted text NOT NULL, repo text NOT NULL, number int NOT NULL,
+         sign text NOT NULL, text text NOT NULL, reply text NOT NULL,
+         PRIMARY KEY (posted, repo, number))""",
 ]
 
 

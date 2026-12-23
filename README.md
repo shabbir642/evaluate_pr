@@ -46,7 +46,8 @@ name, and only where GitHub lets them.
 - Automatic approval (`web/automatic.py`) is off until someone switches it on for themselves. From then on, PR links that
   people post in the team's Slack channel are approved in their name, under the rules shown next to the switch: into
   `uat`, every check green for a minute, none of the engine's gate rules, and none of it their own code. Merging has its
-  own switch. Nothing else counts as asking: no review requests, no messages from apps, no replies in a thread.
+  own switch. Nothing else counts as asking: no review requests, no messages from apps, no replies in a thread. The bot
+  says how it went in the thread under each link.
 - Tokens are stored encrypted. The key (`TOKEN_KEY`) exists only on the server, so the database alone opens none.
 - A token is accepted only from the account that is signed in, and only if it opens the org's private repos.
 - Signing in asks GitHub for no access. It only says who someone is.
@@ -60,10 +61,11 @@ Settings: `DATABASE_URL`, `TOKEN_KEY` (32 random bytes, base64url), `PUBLIC_URL`
 `GH_OAUTH_CLIENT_SECRET`. A push to `master` tests and deploys it (`.github/workflows/deploy.yml`).
 
 Automatic approval also needs `SLACK_BOT_TOKEN` (the bot from "Slack app setup" below, with `groups:history` for a
-private channel or `channels:history` for a public one, and invited to it), `SLACK_CHANNEL` (the channel's id) and
-`SLACK_CHANNEL_NAME` (what the page calls it). It reads the channel once a minute, so `prwatch.py` can run next to it
-with the same app. `IGNORED_CHECKS` (names or patterns, separated by commas) are checks that may fail where the branch
-doesn't require them; the history says when one did. Run the site as one process, or it would look twice.
+private channel or `channels:history` for a public one, `chat:write` for its replies, and invited to the channel),
+`SLACK_CHANNEL` (the channel's id) and `SLACK_CHANNEL_NAME` (what the page calls it). It reads the channel once a
+minute, so `prwatch.py` can run next to it with the same app. `IGNORED_CHECKS` (names or patterns, separated by
+commas) are checks that may fail where the branch doesn't require them; the history says when one did. Run the site as
+one process, or it would look twice.
 
 ## Running tests
 
