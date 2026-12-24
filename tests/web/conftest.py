@@ -15,7 +15,7 @@ os.environ.update(
     PUBLIC_URL=SITE, GH_OAUTH_CLIENT_ID="client-id", GH_OAUTH_CLIENT_SECRET="client-secret",
     TOKEN_KEY=base64.urlsafe_b64encode(b"k" * 32).decode())
 
-from web import automatic, db, github, prs, slack  # noqa: E402
+from web import automatic, db, github, people, prs, signin, slack  # noqa: E402
 from web.app import create_app  # noqa: E402
 
 if not os.environ["DATABASE_URL"]:
@@ -36,11 +36,11 @@ class PR:
         self.approvals, self.changes, self.asked, self.labels = [], [], [], []       # approvals: (login, version)
         self.checks = [("build", "passed", True)]                                    # (name, state, required)
         self.files, self.size, self.kind, self.association = ["src/a.js"], (1, 20), "User", "MEMBER"
-        self.wrote = [by]           # the commits' authors
+        self.ended = 3600           # seconds since the checks ended that aren't running
+        self.more = False           # whether its workflows have jobs that haven't started
         self.readers = []           # people without write access: their approvals don't count
         self.expected = []          # required checks that haven't started
         self.hidden = []            # states of checks beyond the ones GitHub lists
-        self.older = 0              # commits beyond the ones GitHub lists
         self.ruleset = None         # approvals a ruleset asks for, next to the branch's own rule
         self.status = None          # overrides what GitHub would say about merging
         self.lingers = False        # the search still finds it after it was merged
@@ -70,11 +70,14 @@ class PR:
     def node(self, permission):
         person = lambda login: {"login": login, "name": login.title(), "__typename": self.kind}      # noqa: E731
         states = {s for _, s, _ in self.checks} | set(self.hidden)
+        end = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=self.ended)).isoformat()
         rollup = self.checks and {
             "state": "FAILURE" if "failed" in states else "PENDING" if "running" in states else "SUCCESS",
-            "contexts": {"totalCount": len(self.checks) + len(self.hidden), "nodes": [{
+            "contexts": {"totalCount": len(self.checks) + len(self.hidden), "statusContextCountsByState": [],
+                         "checkRunCountsByState": [{"state": s, "count": sum(x == s for _, x, _ in self.checks)} for s in sorted(states)],
+                         "nodes": [{
                 "__typename": "CheckRun", "name": name, "isRequired": required, "detailsUrl": f"https://ci.test/{name}",
-                "status": "IN_PROGRESS" if state == "running" else "COMPLETED",
+                "status": "IN_PROGRESS" if state == "running" else "COMPLETED", "completedAt": None if state == "running" else end,
                 "conclusion": {"passed": "SUCCESS", "failed": "FAILURE", "skipped": "SKIPPED"}.get(state)}
                 for name, state, required in self.checks]}}
         reviews = [("APPROVED", who, version) for who, version in self.approvals] + [
@@ -90,7 +93,6 @@ class PR:
             "repository": {"name": self.repo, "viewerPermission": permission},
             "labels": {"nodes": [{"name": name} for name in self.labels]}, "files": {"nodes": [{"path": f} for f in self.files]},
             "reviewRequests": {"nodes": [{"requestedReviewer": {"login": who}} for who in self.asked]},
-            "authors": {"totalCount": len(self.wrote) + self.older, "nodes": [{"commit": {"author": {"user": who and {"login": who}}}} for who in self.wrote]},
             "baseRef": {
                 "refUpdateRule": (self.needed or self.expected) and {
                     "requiredApprovingReviewCount": self.needed or None,
@@ -99,7 +101,9 @@ class PR:
                     {"parameters": {"requiredApprovingReviewCount": self.ruleset}} for _ in [0] if self.ruleset]}},
             "latestOpinionatedReviews": {"nodes": [{"state": state, "author": person(who), "commit": {"oid": version},
                                                     "authorCanPushToRepository": who not in self.readers} for state, who, version in reviews]},
-            "commits": {"nodes": [{"commit": {"statusCheckRollup": rollup or None}}]}}
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": rollup or None, "checkSuites": {"nodes": [
+                {"status": "QUEUED", "workflowRun": None},       # an app that has nothing to do here
+                {"status": "IN_PROGRESS" if self.more or "running" in states else "COMPLETED", "workflowRun": {"databaseId": 1}}]}}}]}}
 
 
 class FakeGitHub:
@@ -169,10 +173,20 @@ class FakeGitHub:
 
     def _OnePR(self, t, rights, v):
         for p in self.prs:
-            if (p.repo, p.number) == (v["repo"], v["number"]) and p.repo in rights:
-                return {"data": {"repository": {"viewerPermission": rights[p.repo], "pullRequest": p.node(rights[p.repo])}}}
+            if (p.repo.lower(), p.number) == (v["repo"].lower(), v["number"]) and p.repo in rights:
+                return {"data": {"repository": {"name": p.repo, "viewerPermission": rights[p.repo], "pullRequest": p.node(rights[p.repo])}}}
         what = "a PullRequest with the number of 1" if v["repo"] in rights else "a Repository with the name"
         return {"data": {"repository": None}, "errors": [{"message": f"Could not resolve to {what}."}]}
+
+    def _Permission(self, t, rights, v):
+        may = {name.lower(): permission for name, permission in rights.items()}.get(v["repo"].lower())
+        return {"data": {"repository": {"viewerPermission": may}}} if may else {
+            "data": {"repository": None}, "errors": [{"message": "Could not resolve to a Repository with the name."}]}
+
+    def _Marks(self, t, rights, v):
+        assert 0 < len(v["ids"]) <= 50
+        nodes = {f"{p.repo}/{p.number}": p.node(None) for p in self.prs if p.repo in rights}
+        return {"data": {"nodes": [nodes.get(i) for i in v["ids"]]}}
 
     def _Approvers(self, t, rights, v):
         if rights.get(v["repo"]) not in github.CAN_APPROVE:
@@ -183,6 +197,8 @@ class FakeGitHub:
 
     def _write(self, t, rights, method, url, data):
         repo, number, what = re.fullmatch(r"/repos/acme/([\w.-]+)/pulls/(\d+)/(reviews|merge)", url).groups()
+        if self.broken.get("slow down"):
+            raise github.SlowDown(403, "You have exceeded a secondary rate limit", self.broken["slow down"].pop(0))
         p = next(p for p in self.prs if (p.repo, p.number) == (repo, int(number)))
         assert method == {"reviews": "POST", "merge": "PUT"}[what]
         if self.before_write:
@@ -213,10 +229,12 @@ def gh(monkeypatch):
 def clean():
     for table in ("people", "sessions", "actions"):
         db.run("DELETE FROM {s}." + table)
-    for kept in (prs._lists, prs._approvers, prs._acting, automatic._posts, automatic._last):
+    db.run("DELETE FROM {s}.answers")
+    for kept in (prs._lists, prs._slow, prs._slow_asked, prs._approvers, prs._permissions, prs._acting, prs._acted_at, people._known, people._reach,
+                 signin._sessions, github._resting, github._next, automatic._people, automatic._posts, automatic._busy, automatic._last):
         kept.clear()
-    automatic._reload()
-    slack._kept.update(at=0.0, links={})
+    slack.forget()
+    github._APART = 0          # test_net.py has it as it is
 
 
 class Browser:

@@ -4,6 +4,9 @@ evaluate_pr), created on first use.
 
 Every statement and transaction here is safe to run twice, so a connection that
 dropped (a database waking up, a network blip) is retried once on a fresh one.
+
+The database is far away: every trip takes 80 ms. A single statement is one trip,
+a transaction is two more than it has statements.
 """
 import os
 import threading
@@ -84,8 +87,8 @@ def _get_pool():
             # Idle connections close after a minute, so the database can sleep.
             # A transaction-mode pooler in between means no prepared statements.
             _pool = ConnectionPool(
-                os.environ["DATABASE_URL"], min_size=0, max_size=4, max_idle=60,
-                timeout=15, open=True, name="evaluate-pr",
+                os.environ["DATABASE_URL"], min_size=0, max_size=20, max_idle=60,
+                timeout=15, open=True, name="evaluate-pr", num_workers=6,       # so many can be opened at once
                 kwargs={"autocommit": True, "prepare_threshold": None,
                         "connect_timeout": 10, "application_name": "evaluate-pr"})
         return _pool
@@ -101,8 +104,7 @@ def _ensure_schema(conn):
         if not conn.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s",
                             (schema_name(),)).fetchone():
             conn.execute(_sql("CREATE SCHEMA {s}"))
-        for statement in _DDL:
-            conn.execute(_sql(statement))
+        conn.execute(_sql(";\n".join(_DDL)))         # all in one trip, and all or nothing
         _ready = True
 
 
@@ -118,31 +120,33 @@ class Tx:
     def rows(self, text, params=None):
         return self._conn.execute(_sql(text), params).fetchall()
 
-    def many(self, text, params):
-        with self._conn.cursor() as cur:
-            cur.executemany(_sql(text), params)
 
-
-def tx(work):
-    """work(Tx) in one transaction; returns what it returns."""
+def _connected(work):
     import psycopg
     for attempt in (1, 2):
         try:
             with _get_pool().connection() as conn:
                 _ensure_schema(conn)
-                with conn.transaction():
-                    return work(Tx(conn))
+                return work(conn)
         except psycopg.OperationalError:
             if attempt == 2:
                 raise
 
 
+def tx(work):
+    """work(Tx) in one transaction; returns what it returns."""
+    def go(conn):
+        with conn.transaction():
+            return work(Tx(conn))
+    return _connected(go)
+
+
 def run(text, params=None):
-    return tx(lambda t: t.run(text, params))
+    return _connected(lambda conn: Tx(conn).run(text, params))
 
 
 def rows(text, params=None):
-    return tx(lambda t: t.rows(text, params))
+    return _connected(lambda conn: Tx(conn).rows(text, params))
 
 
 def row(text, params=None):

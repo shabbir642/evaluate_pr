@@ -7,7 +7,7 @@ import psycopg
 import pytest
 from conftest import repo
 
-from web import automatic, db, people, prs, slack
+from web import automatic, db, net, people, prs, slack
 
 
 class Channel:
@@ -19,6 +19,13 @@ class Channel:
 
     def time(self):
         return time.time() + self.ahead
+
+    def sleep(self, seconds):
+        self.ahead += seconds
+
+    def ended(self, pr, ago=0):
+        """The last check of this PR ended just now."""
+        pr.ended = ago - self.ahead
 
     def post(self, *links, ago=30, **more):
         """Someone writes a message with links to PRs, given as "api/1"."""
@@ -52,11 +59,25 @@ class Channel:
         """The replies without their link."""
         return [r["text"].rpartition(" <")[0] for r in self.replies]
 
-    def rounds(self, n=1):
-        """n rounds, a minute apart."""
+    def rounds(self, n=1, seconds=60):
+        """Wait `seconds`, then do all that is due, and what follows from it at once; n times."""
         for _ in range(n):
-            self.ahead += 60
-            automatic.look_around()
+            self.ahead += seconds
+            for _ in range(20):
+                automatic._wake.clear()
+                automatic.look_around()
+                if not automatic._wake.is_set():
+                    break
+            else:
+                raise AssertionError("it doesn't come to rest")
+
+
+class AtOnce:
+    """Does a job in the moment it is submitted."""
+
+    @staticmethod
+    def submit(work, *args):
+        work(*args)
 
 
 @pytest.fixture
@@ -67,7 +88,11 @@ def channel(monkeypatch):
     monkeypatch.setattr(slack, "_history", c.history)
     monkeypatch.setattr(slack, "_call", c.call)
     monkeypatch.setattr(slack, "time", c)
+    monkeypatch.setattr(slack, "_next", 0.0)
     monkeypatch.setattr(automatic, "time", c)
+    monkeypatch.setattr(prs, "time", c)
+    monkeypatch.setattr(automatic, "_workers", AtOnce)
+    monkeypatch.setattr(automatic, "_replies", AtOnce)
     return c
 
 
@@ -134,8 +159,9 @@ def test_it_is_on_by_default_merging_included(gh, member, channel):
 
 
 def restart():
-    """The next question to the database sets up its tables again, as after a deploy."""
+    """The next question to the database sets up its tables again, as after a deploy, and nothing is in memory."""
     db._ready = False
+    people._known.clear()
     automatic._reload()
 
 
@@ -170,54 +196,93 @@ def test_removing_the_token_forgets_the_choice_too(gh, member, channel):
     assert switches(b) == {**ON, "chosen": False}
 
 
-def test_a_posted_link_is_approved_once_it_stayed_green_for_a_minute(gh, ana, channel):
+def test_a_posted_link_is_approved_at_once(gh, ana, channel):
     gh.pr("api")
-    channel.post("api/1")
-    channel.rounds()
-    assert gh.writes == [] and "It's next" in said(ana)
-    channel.rounds()
+    channel.post("api/1", ago=1)
+    channel.rounds(seconds=3)
     assert gh.writes == [("ana", "reviews", "api", 1, {"event": "APPROVE", "commit_id": "v1"})]
-    assert said(ana) == "Approved in the name of ana."
     channel.rounds(10)
     assert len(gh.writes) == 1 and said(ana) == "Approved in the name of Ana."
     h = ana.get("/api/history").json["items"]
     assert [(a["login"], a["kind"], a["number"], a["how"], a["despite"]) for a in h] == [("ana", "approve", 1, "automatic", [])]
 
 
-def test_another_check_that_starts_within_the_minute_is_waited_for(gh, ana, channel):
+def test_right_after_its_last_check_another_one_may_start(gh, ana, channel):
+    """One job of a workflow is done, and the next one shows up some seconds later."""
     p = gh.pr("api")
-    channel.post("api/1")
-    channel.rounds()
+    channel.ended(p)
+    channel.post("api/1", ago=1)
+    channel.rounds(4, seconds=3)
+    assert gh.writes == [] and "It's next" in said(ana) and channel.replies == []
     p.checks.append(("deploy", "running", False))
-    channel.rounds()
-    assert "still running: deploy" in said(ana)
+    channel.rounds(4, seconds=6)
+    assert gh.writes == [] and "still running: deploy" in said(ana)
     p.checks[-1] = ("deploy", "failed", False)
-    channel.rounds(6)
+    channel.ended(p)
+    channel.rounds(20, seconds=6)
     assert gh.writes == [] and "failed: deploy" in said(ana)
 
 
-def test_the_minute_starts_again_after_the_last_check(gh, ana, channel):
-    p = gh.pr("api")
-    channel.post("api/1")
-    channel.rounds()
-    p.checks.append(("deploy", "running", False))
-    channel.rounds()
-    p.checks[-1] = ("deploy", "passed", False)
-    channel.rounds()
+def test_it_is_approved_15_seconds_after_the_last_check(gh, ana, channel):
+    p = gh.pr("api", checks=[("build", "passed", True), ("deploy", "running", False)])
+    channel.post("api/1", ago=1)
+    channel.rounds(5)
     assert gh.writes == []
-    channel.rounds()
+    p.checks[-1] = ("deploy", "passed", False)
+    channel.ended(p)
+    channel.rounds(seconds=6)                   # the light look finds it
+    assert gh.writes == [] and "It's next" in said(ana)
+    channel.rounds(seconds=8)
+    assert gh.writes == []
+    channel.rounds(seconds=2)
     assert len(gh.writes) == 1
 
 
-def test_a_new_version_starts_the_minute_again(gh, ana, channel):
-    p = gh.pr("api")
+def test_when_github_says_that_jobs_are_still_to_come(gh, ana, channel):
+    p = gh.pr("api", more=True)
+    channel.ended(p)
+    channel.post("api/1", ago=1)
+    channel.rounds(4, seconds=6)
+    assert gh.writes == [] and "More of them are about to start" in said(ana)
+    p.more = False
+    channel.rounds(seconds=6)
+    assert len(gh.writes) == 1
+
+
+def test_a_workflow_that_never_ends_isnt_waited_for_longer_than_50_seconds(gh, ana, channel):
+    channel.ended(gh.pr("api", more=True))
+    channel.post("api/1", ago=1)
+    channel.rounds(8, seconds=6)
+    assert gh.writes == []
+    channel.rounds(seconds=6)
+    assert len(gh.writes) == 1
+
+
+def test_a_new_version_has_to_pass_again(gh, ana, channel):
+    p = gh.pr("api", checks=[("build", "running", True)])
     channel.post("api/1")
     channel.rounds()
     p.push("v2")
-    channel.rounds()
+    p.checks = []
+    channel.rounds(3, seconds=30)
+    assert gh.writes == [] and said(ana) == "No checks have started on it yet."
+    p.checks = [("build", "passed", True)]
+    channel.ended(p)
+    channel.rounds(seconds=6)
     assert gh.writes == []
-    channel.rounds()
+    channel.rounds(seconds=10)
     assert done(gh) == [("ana", "reviews", 1, "v2")]
+
+
+def test_a_version_whose_checks_havent_started_isnt_one_without_checks(gh, ana, channel):
+    """Also when the site was started again since, and for someone who lets PRs without checks through."""
+    own(ana, unchecked=True)
+    p = gh.pr("api", hours=0, checks=[])                    # just pushed
+    channel.post("api/1", ago=50)
+    channel.rounds(3, seconds=30)
+    assert gh.writes == [] and channel.replies == [] and said(ana) == "No checks have started on it yet."
+    channel.rounds(seconds=31)
+    assert len(gh.writes) == 1 and p.head == "v1"
 
 
 @pytest.mark.parametrize("what, says", [
@@ -280,12 +345,24 @@ def test_a_failure_that_github_does_not_list(gh, member, channel, monkeypatch):
     assert gh.writes == [] and "not all of its checks passed" in said(b)
 
 
-@pytest.mark.parametrize("what", [dict(by="ana"), dict(author="ana"), dict(wrote=["cleo", None, "ana"]), dict(older=1), dict(repo="docs")])
-def test_never_in_the_name_of_someone_who_wrote_any_of_it_or_may_not(gh, ana, channel, what):
+@pytest.mark.parametrize("what, why", [
+    (dict(by="ana"), " Ana raised it."), (dict(author="ana"), " Ana raised it."), (dict(repo="docs"), "")])
+def test_never_in_the_name_of_whoever_raised_it_or_may_not(gh, ana, channel, what, why):
     p = gh.pr(**{"repo": "api", **what})
     channel.post(f"{p.repo}/1")
     channel.rounds(7)
-    assert gh.writes == [] and said(ana) == "It needs 1 approval, and nobody with automatic approval on can give one."
+    assert gh.writes == [] and said(ana) == f"It needs 1 approval, and nobody with automatic approval on can give one.{why}".replace("Ana", "ana")
+
+
+def test_commits_of_ones_own_in_it_make_no_difference(gh, member, channel):
+    """Dee raised it, from a fork, and Ben has pushed to it. Ben's approval counts, and can be given without a click."""
+    for i, login in enumerate(("ana", "ben"), 1):
+        b = on(member(i, login, repo("api")), merge=True)
+    p = gh.pr("api", by="dee", author="dee", needed=2, approvals=[("ana", "v1")])
+    channel.post("api/1")
+    channel.rounds()
+    assert done(gh)[0] == ("ben", "reviews", 1, "v1") and p.state == "MERGED"
+    assert "authors" not in prs.github._ONE and "Commits of yours in it are fine" in " ".join(b.get("/api/automatic").json["rules"])
 
 
 # --- what counts as asking ------------------------------------------------------------
@@ -334,9 +411,10 @@ def test_a_link_counts_for_a_day(gh, ana, channel):
 
 
 def test_taking_the_message_back_takes_the_request_back(gh, ana, channel):
-    gh.pr("api")
+    channel.ended(gh.pr("api"))
     channel.post("api/1")
-    channel.rounds()
+    channel.rounds(seconds=3)
+    assert len(posts(ana)) == 1
     channel.messages.clear()
     channel.rounds(3)
     assert gh.writes == [] and posts(ana) == []
@@ -410,9 +488,9 @@ def test_one_post_asks_for_one_approval(gh, ana, channel):
 @pytest.mark.parametrize("stop", [
     lambda b: b.send("POST", "/api/automatic", {"on": False, "merge": True}), lambda b: b.send("DELETE", "/api/token")])
 def test_switching_it_off_or_removing_the_token_stops_it(gh, ana, channel, stop):
-    gh.pr("api")
+    channel.ended(gh.pr("api"))
     channel.post("api/1")
-    channel.rounds()
+    channel.rounds(seconds=3)
     assert stop(ana).status_code == 200
     channel.rounds(4)
     assert gh.writes == []
@@ -421,27 +499,47 @@ def test_switching_it_off_or_removing_the_token_stops_it(gh, ana, channel, stop)
 def test_switched_off_while_the_pr_is_being_read(gh, ana, channel, monkeypatch):
     gh.pr("api")
     channel.post("api/1")
-    channel.rounds()
-    read = prs.read
+    read = prs.look
 
-    def slow(*args, **more):
-        pr = read(*args, **more)
+    def slow(*args):
+        found = read(*args)
         ana.send("POST", "/api/automatic", {"on": False, "merge": False})
-        return pr
-    monkeypatch.setattr(prs, "read", slow)
+        return found
+    monkeypatch.setattr(prs, "look", slow)
     channel.rounds(3)
     assert gh.writes == []
 
 
 def test_not_while_they_are_clicking(gh, ana, channel):
     gh.pr("api")
-    channel.post("api/1")
-    channel.rounds()
-    with prs.one_at_a_time((1, "api", 1)):
+    channel.post("API/1")
+    with prs.one_at_a_time({"id": 1}, "Api", 1):
         channel.rounds(2)
     assert gh.writes == [] and channel.replies == []
     channel.rounds()
     assert len(gh.writes) == 1
+
+
+@pytest.mark.parametrize("kind, needed", [("approve", 2), ("merge", 0)])
+def test_a_click_while_the_pr_is_being_read(gh, member, channel, monkeypatch, kind, needed):
+    """What was read just before the click doesn't show it. That must not lead to a second approval, or merge."""
+    b = on(member(1, "ana", repo("api")), merge=True)
+    gh.pr("api", needed=needed, approvals=[("ben", "v1")])
+    channel.post("api/1")
+    read, clicked = prs.look, []
+
+    def slow(*args):
+        found = read(*args)
+        if not clicked:
+            clicked.append(1)
+            assert b.send("POST", f"/api/prs/api/1/{kind}", {"head": "v1", "seen": []}).status_code == 200
+        return found
+    monkeypatch.setattr(prs, "look", slow)
+    channel.rounds(3)
+    whats = [what for _, what, *_ in done(gh)]
+    assert whats.count({"approve": "reviews"}.get(kind, kind)) == 1 and whats[-1] == "merge"
+    assert [a["how"] for a in b.get("/api/history").json["items"]][-1] == "click"
+    assert not any("no longer counts" in text for text in channel.said())
 
 
 # --- merging --------------------------------------------------------------------------
@@ -456,10 +554,8 @@ def test_merging_has_its_own_switch(gh, ana, channel):
 def test_it_merges_what_is_approved(gh, member, channel):
     b = on(member(1, "ana", repo("api")), merge=True)
     p = gh.pr("api")
-    channel.post("api/1")
-    channel.rounds(2)
-    assert p.state == "OPEN"
-    channel.rounds()
+    channel.post("api/1", ago=1)
+    channel.rounds(seconds=3)
     assert p.state == "MERGED" and gh.writes[1] == ("ana", "merge", "api", 1, {"merge_method": "merge", "sha": "v1"})
     assert said(b) == "Approved in the name of Ana. Merged in the name of ana."
     channel.rounds(7)
@@ -492,6 +588,25 @@ def test_when_github_would_not_merge_it(gh, member, channel, what, says):
     assert p.state == "MERGED"
 
 
+def test_another_merge_into_the_branch_came_first(gh, member, channel, monkeypatch):
+    """GitHub says so when two are merged at the same time. That's no refusal: it is tried again in a moment."""
+    b = on(member(1, "ana", repo("api")), merge=True)
+    p = gh.pr("api", approvals=[("ben", "v1")])
+    channel.post("api/1")
+    real, times = gh.request, []
+
+    def request(url, *args, **more):
+        if url.endswith("/merge") and len(times) < 5:
+            times.append(channel.ahead)
+            raise prs.ApiError(405, "Base branch was modified. Review and try the merge again.")
+        return real(url, *args, **more)
+    monkeypatch.setattr(prs.github, "request", request)
+    channel.rounds(70, seconds=1)
+    assert p.state == "MERGED" and [t - times[0] for t in times] == [0, 2, 6, 14, 30]
+    assert [a["kind"] for a in b.get("/api/history").json["items"]] == ["merge"]
+    assert db.row("SELECT count(*) FROM {s}.actions") == (1,)
+
+
 def test_the_merge_switch_doesnt_cover_older_posts(gh, ana, channel):
     p = gh.pr("api")
     channel.post("api/1")
@@ -517,23 +632,21 @@ def test_a_version_that_arrives_meanwhile_is_neither_approved_nor_merged(gh, mem
 
 @pytest.mark.parametrize("change, says", [
     (lambda p: setattr(p, "base", "staging"), "It goes into staging, not uat."),
-    (lambda p: p.push("v2"), "Nobody has approved the latest version.")])
-def test_what_changes_between_the_last_two_looks_is_not_merged(gh, member, channel, monkeypatch, change, says):
+    (lambda p: p.push("v2"), "The approval it got no longer counts.")])
+def test_what_changes_while_it_is_approved_is_not_merged(gh, member, channel, monkeypatch, change, says):
     b = on(member(1, "ana", repo("api")), merge=True)
-    p = gh.pr("api", approvals=[("ben", "v1")])
+    p = gh.pr("api")
     channel.post("api/1")
-    channel.rounds()
-    read = prs.read
+    read = prs.look
 
-    def then_change(*args, **more):
-        pr = read(*args, **more)
-        monkeypatch.setattr(prs, "read", read)
+    def then_change(*args):
+        found = read(*args)
+        monkeypatch.setattr(prs, "look", read)
         change(p)
-        return pr
-    monkeypatch.setattr(prs, "read", then_change)
-    monkeypatch.setattr(automatic, "_STEADY", -1)
+        return found
+    monkeypatch.setattr(prs, "look", then_change)
     channel.rounds()
-    assert gh.writes == [] and says in said(b)
+    assert [what for _, what, *_ in done(gh)] == ["reviews"] and says in said(b)
 
 
 # --- everyone's own rules -------------------------------------------------------------
@@ -613,7 +726,7 @@ def test_what_someone_keeps_out(gh, member, channel, monkeypatch, rule, says):
     dict(labels=["WIP"]), dict(size=(101, 20)), dict(checks=[("build", "failed", True), ("lint", "passed", False)]),
     dict(checks=[("build", "running", False)]), dict(expected=["e2e"]), dict(hidden=["failed"]), dict(checks=[("lint", "failed", False)]),
     dict(checks=[("docs", "skipped", False)], hidden=["failed"]), dict(files=["package.json"], approvals=[]), dict(files=["package.json"], approvals=[("ben", "v0")]),
-    dict(wrote=["cleo", "ana"], approvals=[])])
+    dict(by="ana", approvals=[]), dict(author="ana", approvals=[])])
 def test_what_nobody_can_let_through(gh, member, channel, pr):
     b = on(member(1, "ana", repo("api")), merge=True)
     own(b, failing=["*"], lines=100000, unchecked=True, sensitive=True)
@@ -671,8 +784,8 @@ def test_it_says_what_is_over_first(gh, two, channel):
     channel.rounds(2)
     assert channel.said() == [f"{SOON}1 check is still running: build."]
     p.checks[0] = ("build", "passed", True)
-    channel.rounds(2)
-    assert done(gh) == [("ben", "reviews", 1, "v1")]
+    channel.rounds()
+    assert done(gh) == [("ben", "reviews", 1, "v1"), ("ben", "merge", 1, "v1")]
 
 
 def test_nobody_can_merge_it_under_their_rules(gh, two, channel):
@@ -680,6 +793,21 @@ def test_nobody_can_merge_it_under_their_rules(gh, two, channel):
     channel.post("api/1")
     channel.rounds(8)
     assert gh.writes == [] and channel.said() == [f"{HELD}Approved by Cy. Not merged automatically. It changes sensitive files: package.json."]
+
+
+def test_what_keeps_one_from_merging_isnt_said_when_another_could(gh, two, channel):
+    """The failed check is fine for Ben. What's left is that GitHub doesn't allow it."""
+    gh.pr("api", checks=RED, approvals=[("cy", "v1")], status="BLOCKED")
+    channel.post("api/1")
+    channel.rounds(3)
+    assert gh.writes == [] and channel.said() == [f"{OK}Approved by Cy. It can't be merged yet: a rule on uat is blocking it."]
+
+
+def test_every_warning_of_a_click_counts():
+    checks = dict(failed=[], running=[], missing=[], passed=1)
+    pr = dict(checks=checks, files=1, lines=1, warnings=dict(approve=["A."], merge=["B."]))
+    assert automatic._warnings(pr, "merge", automatic._rules()) == (["A.", "B."], [])
+    assert automatic._warnings(pr, "approve", automatic._rules()) == (["A."], [])
 
 
 @pytest.mark.parametrize("approvals", [[], [("cy", "v1")]])
@@ -693,7 +821,7 @@ def test_someone_whose_answer_is_missing(gh, two, channel, monkeypatch, approval
     real = gh.request
 
     def request(url, token=None, *args, **more):
-        if token == silent and "OnePR" in str(args):
+        if token == silent and ("OnePR" in str(args) or "Permission" in str(args)):
             raise prs.ApiError(502, "down")
         return real(url, token, *args, **more)
     monkeypatch.setattr(prs.github, "request", request)
@@ -705,11 +833,21 @@ def test_someone_whose_answer_is_missing(gh, two, channel, monkeypatch, approval
     assert bool(gh.writes) != same
 
 
-def test_a_repo_is_left_out_however_the_link_spells_it(gh, ana, channel):
-    own(ana, skip=["api"])
-    channel.post("API/1")
+def test_a_repo_is_left_out_however_the_link_spells_it(gh, member, channel):
+    b = on(member(1, "ana", repo("Web")))
+    assert own(b, skip=["web"])["own"]["skip"] == ["Web"]
+    channel.post("WEB/1")
     channel.rounds(2)
-    assert channel.said() == [f"{HELD}Nobody has automatic approval on for API."] and gh.asked("OnePR") == 0
+    assert channel.said() == [f"{HELD}Nobody has automatic approval on for WEB."] and gh.asked("OnePR") == 0
+
+
+def test_one_pr_however_the_links_spell_it(gh, ana, channel):
+    gh.pr("api")
+    channel.post("API/1", ago=40)
+    channel.post("Api/1")
+    channel.rounds(3)
+    assert len(gh.writes) == 1 and len(channel.replies) == 1 and gh.writes[0][2] == "api"
+    assert [p["repo"] for p in posts(ana)] == ["api"] and "/#prs/api/1|" in channel.replies[0]["text"]
 
 
 def test_when_nobody_merges_it_is_done_with_the_last_approval(gh, ana, channel):
@@ -750,15 +888,13 @@ def test_rules_that_are_incomplete(gh, ana, channel, body):
 
 def test_it_replies_in_the_thread_under_the_link(gh, ana, channel):
     gh.pr("api", needed=2)
-    message = channel.post("api/1")
-    channel.rounds()
-    assert channel.replies == []
-    channel.rounds()
+    message = channel.post("api/1", ago=1)
+    channel.rounds(seconds=3)
+    text = f"{OK}Approved in the name of Ana. It needs 1 more approval, and nobody else with automatic approval on can give one."
     link = f"<{os.environ['PUBLIC_URL']}/#prs/api/1|Open it on Evaluate PR>"
-    assert channel.replies == [{"ts": "r1", "thread": message["ts"], "text": f"{OK}Approved in the name of ana. {link}", "changed": 0}]
+    assert channel.replies == [{"ts": "r1", "thread": message["ts"], "text": f"{text} {link}", "changed": 1}]
     channel.rounds(12)
-    assert channel.said() == [f"{OK}Approved in the name of Ana. It needs 1 more approval, and nobody else with automatic approval on can give one."]
-    assert channel.replies[0]["changed"] == 1
+    assert channel.said() == [text] and channel.replies[0]["changed"] == 1
 
 
 def test_waiting_is_said_first_and_the_outcome_in_a_new_reply(gh, ana, channel):
@@ -810,17 +946,19 @@ def test_when_there_is_nothing_to_say(gh, ana, channel, what, ago):
 
 
 def test_checks_get_time_to_start(gh, ana, channel):
-    p = gh.pr("api", checks=[])
-    channel.post("api/1")
+    p = gh.pr("api", checks=[], hours=0)                    # raised just now
+    channel.post("api/1", ago=0)
     channel.rounds()
     assert channel.replies == [] and said(ana) == "No checks have started on it yet."
     p.checks = [("build", "passed", True)]
-    channel.rounds(2)
-    assert channel.said() == [f"{OK}Approved in the name of ana."]
-    gh.pr("api", 2, checks=[])
-    channel.post("api/2", ago=-60)
-    channel.rounds(4)
-    assert channel.said()[1:] == [f"{HELD}Not approved automatically. No checks ran on it."]
+    channel.rounds()
+    assert channel.said() == [f"{OK}Approved in the name of Ana."]
+    gh.pr("api", 2, checks=[], hours=0)
+    gh.pr("api", 3, checks=[])                              # two hours ago
+    channel.post("api/2", ago=-120)
+    channel.post("api/3", ago=-121)
+    channel.rounds()
+    assert channel.said()[1:] == [f"{HELD}Not approved automatically. No checks ran on it."] * 2
 
 
 def test_the_name_of_a_file_cant_call_everyone(gh, ana, channel):
@@ -835,7 +973,7 @@ def test_several_links_in_one_message(gh, ana, channel):
     gh.pr("api", 2, base="master")
     message = channel.post("api/1", "api/2")
     channel.rounds(2)
-    assert sorted(channel.said()) == [f"{HELD}api #2: Not approved automatically. It goes into master, not uat.", f"{OK}api #1: Approved in the name of ana."]
+    assert sorted(channel.said()) == [f"{HELD}api #2: Not approved automatically. It goes into master, not uat.", f"{OK}api #1: Approved in the name of Ana."]
     assert {r["thread"] for r in channel.replies} == {message["ts"]}
 
 
@@ -886,16 +1024,37 @@ def test_slack_not_taking_a_reply_stops_nothing(gh, ana, channel):
     channel.rounds(4)
     assert len(gh.writes) == 1 and channel.replies == []
     channel.refuses = False
-    channel.rounds()
+    channel.rounds(4)
     assert channel.said() == [f"{OK}Approved in the name of Ana."]
 
 
-def test_a_reply_that_slack_keeps_refusing_is_dropped(gh, ana, channel):
+def test_a_reply_is_tried_again_soon_and_then_less_and_less(gh, ana, channel):
+    gh.pr("api")
+    channel.post("api/1")
+    channel.refuses, when = True, []
+    for second in range(0, 1500, 3):
+        before = channel.tries
+        channel.rounds(seconds=3)
+        when += [second] * (channel.tries - before)
+    assert when == [0, 0, 15, 75, 315, 1275]                # "Approved", and then the same with what is left to do
+    channel.refuses = False
+    channel.rounds(100)
+    assert channel.replies == []
+
+
+def test_when_slack_says_how_long_to_wait(gh, ana, channel, monkeypatch):
     gh.pr("api", base="master")
     channel.post("api/1")
-    channel.refuses = True
-    channel.rounds(12)
-    assert channel.tries == 3
+    write, tries = channel.call, []
+
+    def busy(*args):
+        tries.append(channel.ahead)
+        if len(tries) < 9:
+            raise slack.Problem("Slack isn't answering right now.", 30)
+        return write(*args)
+    monkeypatch.setattr(slack, "_call", busy)
+    channel.rounds(100, seconds=3)
+    assert len(channel.replies) == 1 and [b - a for a, b in zip(tries, tries[1:])] == [30] * 8
 
 
 # --- when something is down -----------------------------------------------------------
@@ -905,27 +1064,48 @@ def test_github_not_answering_is_waited_out(gh, ana, channel):
     channel.post("api/1")
     gh.down = 502
     channel.rounds(3)
-    assert gh.writes == [] and said(ana) == "It couldn't be read just now. The next try is in a minute." and channel.replies == []
+    assert gh.writes == [] and said(ana) == automatic._AGAIN and channel.replies == []
     gh.down = None
     channel.rounds(2)
     assert len(gh.writes) == 1
 
 
-def test_github_not_answering_for_a_moment_costs_a_minute(gh, ana, channel):
+def test_github_not_answering_for_a_moment_costs_two_seconds(gh, ana, channel):
     gh.pr("api")
     channel.post("api/1")
-    channel.rounds()
     gh.down = 502
-    channel.rounds()
+    channel.rounds(seconds=3)
     gh.down = None
-    channel.rounds()
+    channel.rounds(seconds=1)
+    assert gh.writes == []
+    channel.rounds(seconds=1)
     assert len(gh.writes) == 1
+
+
+def test_github_not_answering_for_long_is_asked_less_and_less(gh, ana, channel):
+    gh.pr("api")
+    channel.post("api/1", ago=1)
+    gh.down = 502
+    channel.rounds(300, seconds=1)
+    asked = [call for call in gh.calls if call[0] == "POST" and "OnePR" in str(call[2])]
+    assert len(asked) == 9                      # after 2, 4, 8, 16, 32 seconds, and then once a minute
 
 
 def test_a_pr_that_nobody_can_open(gh, ana, channel):
     channel.post("secret/1")
     channel.rounds(2)
     assert channel.said() == ["\u23f8\ufe0f Nobody with automatic approval on can open it."]
+
+
+def test_a_saved_token_that_cant_be_opened_any_more(gh, member, channel, monkeypatch):
+    """The key on the server was replaced: only people who have added a token since are left."""
+    on(member(1, "ana", repo("api")))
+    monkeypatch.setenv("TOKEN_KEY", "bm90IHRoZSBrZXkgZnJvbSBiZWZvcmUsIDMyIGJ5dGU=")
+    on(member(2, "ben", repo("api")))
+    gh.pr("api")
+    channel.post("api/1")
+    channel.rounds()
+    assert [who for who, *_ in done(gh)] == ["ben"] and [p["login"] for p in automatic._on()] == ["ben"]
 
 
 def test_a_token_that_github_no_longer_takes(gh, member, channel):
@@ -956,16 +1136,18 @@ def test_what_may_or_may_not_have_gone_through_is_looked_at_again(gh, member, ch
     p = gh.pr("api", approvals=[("ben", "v1")] if what == "merge" else [])
     gh.broken[what] = [502]
     channel.post("api/1")
-    channel.rounds(2)
+    channel.rounds(seconds=3)
     assert db.row("SELECT done FROM {s}.actions") == (False,) and channel.replies == []
-    channel.rounds(3)
+    channel.rounds(seconds=1)
+    assert p.state == "OPEN"
+    channel.rounds(seconds=1)                   # 2 seconds later, and not in 5 minutes
     assert p.state == "MERGED" and channel.said()[-1].startswith(OK)
 
 
 def test_slack_not_answering(gh, ana, channel):
-    gh.pr("api")
+    channel.ended(gh.pr("api"))
     channel.post("api/1")
-    channel.rounds()
+    channel.rounds(seconds=3)
     channel.error = "Slack isn't answering right now."
     for _ in range(3):
         with pytest.raises(slack.Problem):
@@ -988,26 +1170,28 @@ def test_one_pr_going_wrong_doesnt_stop_the_others(gh, ana, channel, monkeypatch
 
 
 def test_the_loop_survives_everything(monkeypatch, caplog):
-    fails, seen = [slack.Problem("no"), psycopg.OperationalError("host=secret"), RuntimeError("secret"), None], []
+    fails = [slack.Problem("no"), slack.Problem("slow down", 40), psycopg.OperationalError("host=secret"), RuntimeError("secret"), None]
+    seen, waits = [], []
 
     def look():
         seen.append(1)
         if fails[len(seen) - 1]:
             raise fails[len(seen) - 1]
+        return 3
 
     class Wake:
         clear = staticmethod(lambda: None)
 
         @staticmethod
         def wait(seconds):
-            assert seconds == 60
+            waits.append(seconds)
             if len(seen) == len(fails):
                 raise SystemExit
     monkeypatch.setattr(automatic, "look_around", look)
     monkeypatch.setattr(automatic, "_wake", Wake)
     with pytest.raises(SystemExit):
         automatic._loop()
-    assert len(seen) == 4 and "secret" not in caplog.text and "automatic: no" in caplog.text
+    assert waits == [15, 40, 15, 15, 3] and "secret" not in caplog.text and "automatic: no" in caplog.text
 
 
 # --- asking Slack ---------------------------------------------------------------------
@@ -1015,17 +1199,18 @@ def test_the_loop_survives_everything(monkeypatch, caplog):
 @pytest.mark.parametrize("answer, says", [
     ({"ok": False, "error": "not_in_channel"}, "isn't in the channel"), ({"ok": False, "error": "missing_scope"}, "groups:history"),
     ({"ok": False, "error": "invalid_auth"}, "doesn't accept the bot's token"), ({"ok": False, "error": "fatal"}, "Slack says: fatal."),
-    (prboard.ApiError(500, "x"), "isn't answering"), (ValueError(), "isn't answering")])
+    (prboard.ApiError(500, "x"), "isn't answering"), (net.SlowDown(429, "x", 7), "isn't answering")])
 def test_what_slack_says_in_words(monkeypatch, answer, says):
     monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
     monkeypatch.setenv("SLACK_CHANNEL", "C1")
 
-    def request(url, headers, **more):
+    def request(method, url, headers, **more):
         assert url.startswith("https://slack.com/api/conversations.history?channel=C1&oldest=") and headers["Authorization"] == "Bearer xoxb-test"
+        assert method == "GET" and more["again"] is True
         if isinstance(answer, Exception):
             raise answer
         return answer, {}
-    monkeypatch.setattr(prboard, "_request", request)
+    monkeypatch.setattr(net, "ask", request)
     with pytest.raises(slack.Problem) as e:
         slack.posted()
     assert says in str(e.value) and "xoxb" not in str(e.value)
@@ -1036,10 +1221,11 @@ def test_how_slack_is_asked_to_write(monkeypatch):
     monkeypatch.setenv("SLACK_CHANNEL", "C1")
     asked = []
 
-    def request(url, headers, method, data, timeout):
+    def request(method, url, headers, data, timeout, again):
+        assert again is False                   # or a message could be there twice
         asked.append((url.rstrip("?"), headers["Authorization"], method, data))
         return {"ok": True, "ts": "2.0"}, {}
-    monkeypatch.setattr(prboard, "_request", request)
+    monkeypatch.setattr(net, "ask", request)
     assert slack.reply("1.0", "hi") == slack.reply("1.0", "hello", "2.0") == "2.0"
     assert asked == [
         ("https://slack.com/api/chat.postMessage", "Bearer xoxb-test", "POST",
@@ -1077,9 +1263,9 @@ def test_switching_it_on_again_doesnt_move_the_start(gh, ana):
 
 
 def test_a_token_replaced_during_a_look_is_not_blamed(gh, ana, channel, monkeypatch):
-    gh.pr("api")
+    channel.ended(gh.pr("api"))
     channel.post("api/1")
-    channel.rounds()                            # from here on the old token is in memory
+    channel.rounds(seconds=3)                   # from here on the old token is in memory
     gh.token("ghp_new", 1, "ana", [repo("api")])
     del gh.tokens["ghp_ana"]
     monkeypatch.setattr(automatic, "changed", lambda: None)

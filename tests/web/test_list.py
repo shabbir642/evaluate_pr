@@ -95,6 +95,31 @@ def test_a_list_is_kept_and_renewed_behind_the_scenes(gh, member, monkeypatch):
     assert after[1]["title"].startswith("Not seen") and after[2]["checks"] == "passed"
 
 
+def test_a_first_list_that_takes_long_doesnt_hold_up_the_site(gh, member, monkeypatch):
+    """The page asks again then. When many wait for theirs already, the others are told so at once."""
+    ana = member(1, "ana", repo("api"))
+    gh.pr("api")
+    answer, whole = threading.Event(), gh._OpenPRs
+    monkeypatch.setattr(gh, "_OpenPRs", lambda *a: answer.wait(5) and whole(*a))
+    monkeypatch.setattr(prs, "_patient", threading.Semaphore(1))
+    out = []
+    waiting = threading.Thread(target=lambda: out.append(ana.get("/api/prs").json))
+    waiting.start()
+    while prs._patient._value:
+        time.sleep(0.01)
+    began = time.time()
+    got = ana.get("/api/prs").json
+    assert got["prs"] is None and got["loading"] is True and time.time() - began < 1
+    answer.set()
+    waiting.join(5)
+    assert len(out[0]["prs"]) == len(ana.get("/api/prs").json["prs"]) == 1 and prs._patient._value == 1
+
+
+def test_an_empty_list_is_a_list(gh, member):
+    got = member(1, "ana", repo("api")).get("/api/prs").json
+    assert got["prs"] == [] and got["at"] and got["loading"] is False
+
+
 def test_the_slow_parts_are_asked_only_for_prs_that_need_it(gh, member):
     ana = member(1, "ana", repo("api"))
     first, second, third = (gh.pr("api", n) for n in (1, 2, 3))
@@ -144,7 +169,9 @@ def test_when_github_says_slow_down_it_is_not_asked_again_at_once(gh, member):
     ana = member(1, "ana", repo("api"))
     gh.pr("api")
     gh.broken = {"OpenPRs": [403] * 7}
-    assert ana.get("/api/prs").status_code == 422 and gh.asked("OpenPRs") == 7
+    assert ana.get("/api/prs").status_code == 422
+    spans = [data["variables"]["search"] for _, url, data in gh.calls if url == "/graphql" and "query OpenPRs" in data["query"]]
+    assert 0 < len(spans) == len(set(spans))
 
 
 def test_one_dropped_answer_does_not_matter(gh, member):

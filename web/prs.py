@@ -5,12 +5,14 @@ import datetime
 import logging
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import prboard
 
 from . import db, github, people
 from .github import ApiError
+from .kept import Kept
+from .net import SlowDown
 from .people import Refused
 
 log = logging.getLogger("evaluate-pr")
@@ -23,17 +25,28 @@ _GROUP = 5
 _SETTLED = 300             # seconds approval and checks are used again while nothing on the PR changes
 _QUIET = 600               # not for PRs touched this recently: their checks may only be starting
 FRESH = 45                 # seconds before a list is fetched again
-_KEEP = 3600               # seconds an unused list stays in memory
-_APPROVERS_AGE = 600
+_KEEP = 3600               # seconds an unused list, or what is known about a PR, stays in memory
 
-_queries = ThreadPoolExecutor(30, thread_name_prefix="github")
+# For lists. GitHub takes seconds for each, and counts every person's on their own.
+_queries = ThreadPoolExecutor(100, thread_name_prefix="github")
+_loads = ThreadPoolExecutor(30, thread_name_prefix="list")       # each waits for many of _queries
+_aside = ThreadPoolExecutor(16, thread_name_prefix="pr")         # for one PR, so that it never waits for lists
+_patient = threading.Semaphore(16)      # so many of the site's threads may wait for a first list; the rest stays free
 _lock = threading.Lock()
 _lists = {}                # github id -> _List
-_approvers = {}            # (github id, repo) -> (when, people)
+_slow = {}                 # PR id -> (its updatedAt, when asked, its slow parts), the same for everyone who can see it
+_slow_asked = {}           # (PR id, its updatedAt) -> the Future of whoever asks for them right now
+_approvers = Kept(600)     # (github id, repo) -> people
+_permissions = Kept(600)   # (github id, repo) -> what they may do in it
 _acting = set()            # (github id, repo, number) being approved or merged right now
+_acted_at = {}             # the same -> when that was last done
 
 NOT_THERE = "That PR doesn't exist, or your token can't see it."
 UNCLEAR = "GitHub didn't answer, so it may or may not have gone through. Check the PR on GitHub before trying again."
+
+
+class NotDone(Refused):
+    """GitHub refused to approve or merge, or didn't say whether it has."""
 
 
 class Changed(Exception):
@@ -67,6 +80,10 @@ def _approved_by(login, node):
         if (r["author"] or {}).get("login") == login and r["state"] == "APPROVED":
             return "latest" if (r["commit"] or {}).get("oid") == node["headRefOid"] else "older"
     return None
+
+
+def moment(text):
+    return datetime.datetime.fromisoformat(text).timestamp()
 
 
 def _rollup(node):
@@ -118,7 +135,6 @@ class _List:
     def __init__(self):
         self.rows, self.at, self.used, self.stale = None, 0.0, time.time(), False
         self.acted = 0.0            # when the person last approved or merged something here
-        self.slow = {}              # PR id -> (its updatedAt, when asked, its slow parts)
         self.loading = None         # threading.Event while a fetch runs
         self.refused = None
 
@@ -128,7 +144,7 @@ def _twice(call, *args):
     try:
         return call(*args)
     except ApiError as e:
-        if e.status in (401, 403, 429):
+        if e.status in (401, 403, 429) or isinstance(e, SlowDown):
             raise
         return call(*args)
 
@@ -136,18 +152,52 @@ def _twice(call, *args):
 def _settled(node, kept, now):
     updated, asked, parts = kept
     return (updated == node["updatedAt"] and now - asked < _SETTLED and _checks_state(parts) != "running"
-            and now - datetime.datetime.fromisoformat(updated).timestamp() > _QUIET)
+            and now - moment(updated) > _QUIET)
 
 
-def _add_slow_parts(token, entry, nodes):
-    now = time.time()
-    slow = {i: entry.slow[i] for i, n in nodes.items() if i in entry.slow and _settled(n, entry.slow[i], now)}
-    missing = [i for i in nodes if i not in slow]
-    groups = [missing[i:i + _GROUP] for i in range(0, len(missing), _GROUP)]
-    for found in _queries.map(lambda ids: _twice(github.slow_parts, token, ids), groups):
-        slow.update({i: (nodes[i]["updatedAt"], now, parts) for i, parts in found.items()})
-    entry.slow = slow
-    return [{**n, **slow[i][2]} for i, n in nodes.items() if i in slow], len(missing)
+def _ask_slow_parts(token, nodes, ids):
+    """{id: what _slow keeps about it} for these of the nodes."""
+    now, out = time.time(), {}
+    groups = [ids[i:i + _GROUP] for i in range(0, len(ids), _GROUP)]
+    for found in _queries.map(lambda group: _twice(github.slow_parts, token, group), groups):
+        out.update({i: (nodes[i]["updatedAt"], now, parts) for i, parts in found.items()})
+    with _lock:
+        _slow.update(out)
+    return out
+
+
+def _add_slow_parts(token, nodes):
+    """
+    The nodes with what GitHub takes long for, and how many had to be asked about. When many people open the site at
+    the same time, each PR is asked about once: whoever is first asks, and the others wait for that.
+    """
+    now, mine, others = time.time(), {}, {}
+    with _lock:
+        for i in [i for i, kept in _slow.items() if now - kept[1] > _KEEP]:
+            del _slow[i]
+        slow = {i: _slow[i] for i, n in nodes.items() if i in _slow and _settled(n, _slow[i], now)}
+        for i, n in nodes.items():
+            if i not in slow:
+                key = i, n["updatedAt"]
+                if key in _slow_asked:
+                    others[i] = _slow_asked[key]
+                else:
+                    mine[i] = _slow_asked[key] = Future()
+    found = {}
+    try:
+        found = _ask_slow_parts(token, nodes, list(mine))
+    finally:                                    # before waiting for others: they may be waiting for these
+        with _lock:
+            for i in mine:
+                del _slow_asked[i, nodes[i]["updatedAt"]]
+        for i, asked in mine.items():
+            asked.set_result(found.get(i))
+    slow.update(found)
+    theirs = {i: asked.result() for i, asked in others.items()}
+    slow.update({i: got for i, got in theirs.items() if got})
+    left = [i for i, got in theirs.items() if not got]          # it didn't work for them, but it may for us
+    slow.update(_ask_slow_parts(token, nodes, left))
+    return [{**n, **slow[i][2]} for i, n in nodes.items() if i in slow], len(mine) + len(left)
 
 
 def _fetch(me, token, entry):
@@ -158,7 +208,7 @@ def _fetch(me, token, entry):
                                               now - datetime.timedelta(days=s[1])), _SPANS)
         # GitHub's search can still find a PR for a moment after it was merged.
         found = {n["id"]: n for part in parts for n in part if n["state"] == "OPEN"}
-        nodes, asked = _add_slow_parts(token, entry, found)
+        nodes, asked = _add_slow_parts(token, found)
         rows = sorted((_row(me, n) for n in nodes), key=lambda r: r["updatedAt"], reverse=True)
         with _lock:
             if entry.acted < began:         # else this is from before what they just did; the next look fetches again
@@ -176,12 +226,8 @@ def _fetch(me, token, entry):
         done.set()
 
 
-def listing(me, refresh=False):
-    """
-    {prs, at, loading, stale}: the org's open PRs of the last DAYS days that this
-    person's token can see. The first call waits for GitHub; later ones answer at
-    once with the last list, and fetch a new one behind it when it is FRESH seconds old.
-    """
+def renew(me, refresh=False):
+    """Fetch this person's list behind the scenes, unless it is new or on its way. Returns it, and what to wait for."""
     token = people.token_of(me["id"])
     now = time.time()
     with _lock:
@@ -191,13 +237,26 @@ def listing(me, refresh=False):
         entry.used = now
         if not entry.loading and (refresh or now - entry.at > FRESH):
             entry.loading = threading.Event()
-            threading.Thread(target=_fetch, args=(me, token, entry), daemon=True).start()
-        loading = entry.loading
-    if entry.rows is None and loading:
-        loading.wait(45)
+            _loads.submit(_fetch, me, token, entry)
+        return entry, entry.loading
+
+
+def listing(me, refresh=False):
+    """
+    {prs, at, loading, stale}: the org's open PRs of the last DAYS days that this
+    person's token can see. The first call waits for GitHub, but not for long: prs is
+    None when the first list is still on its way. Later ones answer at once with the
+    last list, and fetch a new one behind it when it is FRESH seconds old.
+    """
+    entry, loading = renew(me, refresh)
+    if entry.rows is None and loading and _patient.acquire(blocking=False):
+        try:
+            loading.wait(10)
+        finally:
+            _patient.release()
     if entry.refused:
         raise Refused(entry.refused)
-    if entry.rows is None:
+    if entry.rows is None and not entry.loading:
         raise Refused(people.BUSY)
     return {"prs": entry.rows, "at": datetime.datetime.fromtimestamp(entry.at, datetime.timezone.utc),
             "loading": entry.loading is not None, "stale": entry.stale, "days": DAYS}
@@ -207,13 +266,16 @@ def forget(github_id):
     """After a token is added, replaced or removed: nothing read with the old one may be shown."""
     with _lock:
         _lists.pop(github_id, None)
-        for key in [k for k in _approvers if k[0] == github_id]:
-            del _approvers[key]
+    _approvers.clear()
+    _permissions.clear()
 
 
 def _acted(me, kind, repo, number):
     """Bring the kept list in line with what was just done; the next look fetches a new one."""
     with _lock:
+        if len(_acted_at) > 5000:
+            _acted_at.clear()
+        _acted_at[me["id"], repo.lower(), number] = time.time()
         entry = _lists.get(me["id"])
         if not entry or entry.rows is None:
             return
@@ -251,11 +313,17 @@ _CONCLUSION = {"SUCCESS": "passed", "NEUTRAL": "skipped", "SKIPPED": "skipped"}
 def _checks(node, required):
     """
     {state, failed, running: [{name, url, required}], missing: [required ones that didn't start],
-     passed, skipped, unlisted: counts}. GitHub lists 100 of them; `state` is about all.
+     passed, skipped, unlisted: counts, endedAt: when the last one ended, unfinished: whether a workflow
+     still has jobs to come}. GitHub lists 100 of them; `state` is about all.
     """
     listed = _rollup(node).get("contexts") or {"totalCount": 0, "nodes": []}
+    ends = [c["completedAt"] if c["__typename"] == "CheckRun" else c["createdAt"] for c in listed["nodes"]]
+    runs = [run for c in node["commits"]["nodes"] for run in (c["commit"].get("checkSuites") or {}).get("nodes") or []]
     out = {"state": _checks_state(node), "failed": [], "running": [], "passed": 0, "skipped": 0,
-           "unlisted": listed["totalCount"] - len(listed["nodes"])}
+           "unlisted": listed["totalCount"] - len(listed["nodes"]),
+           "endedAt": max((moment(end) for end in ends if end), default=0.0),
+           # Other apps than GitHub Actions open a suite for every version, even when they have nothing to do.
+           "unfinished": any(run["workflowRun"] and run["status"] != "COMPLETED" for run in runs)}
     missing = set(required)
     for c in listed["nodes"]:
         if c["__typename"] == "CheckRun":
@@ -363,9 +431,6 @@ def _details(me, permission, node, can_approve):
     reviews = node["latestOpinionatedReviews"]["nodes"]
     needed, required = _branch_asks_for(node)
     checks = _checks(node, required)
-    commits = node["authors"]
-    wrote = {((c["commit"]["author"] or {}).get("user") or {}).get("login") for c in commits["nodes"]}
-    wrote_some = login in wrote | {by["login"], author["login"]} or commits["totalCount"] > len(commits["nodes"])   # or can't tell
     approvals = {
         "needed": needed,
         "given": [{**_person(r["author"]), "latest": (r["commit"] or {}).get("oid") == node["headRefOid"],
@@ -402,7 +467,7 @@ def _details(me, permission, node, can_approve):
         "raisedBy": author, "createdAt": node["createdAt"], "updatedAt": node["updatedAt"],
         "files": node["changedFiles"], "lines": node["additions"] + node["deletions"],
         "checks": checks, "approval": _approval(node), "approvals": approvals, "canApprove": can_approve,
-        "you": {"ownCode": by["login"] == login, "wroteSome": wrote_some,
+        "you": {"ownCode": by["login"] == login,
                 "approved": you_approved, "cannotApprove": cannot_approve,
                 "cannotMerge": _cannot_merge(node, permission, checks, approvals)},
         "settling": node["state"] == "OPEN" and node["mergeStateStatus"] == "UNKNOWN",
@@ -411,52 +476,76 @@ def _details(me, permission, node, can_approve):
 
 
 def _who_can_approve(me, token, repo):
-    key, now = (me["id"], repo), time.time()
-    with _lock:
-        kept = _approvers.get(key)
-    if kept and now - kept[0] < _APPROVERS_AGE:
-        return kept[1]
     try:
-        found = github.approvers(token, repo)
+        return _approvers.get((me["id"], repo), lambda: _ask_who_can_approve(token, repo))
     except ApiError:
         return []
+
+
+def _ask_who_can_approve(token, repo):
+    found = github.approvers(token, repo)
     if found is None:       # GitHub tells this only to people with write access; we know who has added a token here
         found = [{"login": login, "name": name} for login, name in db.rows(
             """SELECT p.login, p.name FROM {s}.people p JOIN {s}.repo_rights r USING (github_id)
                WHERE r.repo = %s AND r.permission = ANY(%s)""", (repo, sorted(github.CAN_APPROVE)))]
-    found = sorted(found, key=lambda p: p["name"].lower())
-    with _lock:
-        if len(_approvers) > 2000:
-            _approvers.clear()
-        _approvers[key] = (now, found)
-    return found
+    return sorted(found, key=lambda p: p["name"].lower())
 
 
-def read(me, token, repo, number, who=True):
-    """The PR as this person's token sees it now. Who else can approve is another request; who=False saves it."""
-    others = _queries.submit(_who_can_approve, me, token, repo) if who else None
+def _asking(me, token, ask, *args):
+    """Ask GitHub about one PR or repo. What goes wrong is said in words that the person can do something with."""
     try:
-        permission, node = github.one_pr(token, repo, number)
+        return ask(token, *args)
     except ApiError as e:
         if e.status == 401:
             raise Refused(people.token_rejected(me["id"], token))
         if "Could not resolve to" in e.message:
             raise Refused(NOT_THERE)
-        log.warning("one PR: %s %s", e.status, e.message[:200])
+        log.warning("%s: %s %s", ask.__name__, e.status, e.message[:200])
         raise Refused(people.BUSY)
-    return _details(me, permission, {**node, "repo": repo}, others.result() if others else [])
+
+
+def look(me, token, repo, number):
+    """What this person may do in the repo, and the PR as GitHub describes it now. For seen_by()."""
+    return _asking(me, token, github.one_pr, repo, number)
+
+
+def permission(me, token, repo):
+    """What this person may do in the repo, at most ten minutes ago."""
+    return _permissions.get((me["id"], repo.lower()), lambda: _asking(me, token, github.permission, repo))
+
+
+def seen_by(me, permission, node, can_approve=()):
+    """The PR as this person may see and change it."""
+    return _details(me, permission, node, list(can_approve))
+
+
+def after(me, kind, node):
+    """The PR as it must be now that this person has approved or merged it, until GitHub is asked again."""
+    if kind == "merge":
+        return {**node, "state": "MERGED"}
+    others = [r for r in node["latestOpinionatedReviews"]["nodes"] if (r["author"] or {}).get("login") != me["login"]]
+    mine = {"state": "APPROVED", "author": {"login": me["login"], "name": me["name"]}, "authorCanPushToRepository": True,
+            "commit": {"oid": node["headRefOid"]}}
+    return {**node, "mergeStateStatus": "UNKNOWN", "latestOpinionatedReviews": {"nodes": others + [mine]}}
 
 
 def details(me, repo, number):
-    return read(me, people.token_of(me["id"]), repo, number)
+    token = people.token_of(me["id"])
+    others = _aside.submit(_who_can_approve, me, token, repo)
+    return seen_by(me, *look(me, token, repo, number), others.result())
 
 
 # --- approving and merging ----------------------------------------------------------------
 
 @contextlib.contextmanager
-def one_at_a_time(key):
+def one_at_a_time(me, repo, number, since=None):
+    """
+    Two clicks, or a click and the automatic approval, never do the same thing twice. since: when the PR was read, if
+    that was before this: what they have done after that, it doesn't know about.
+    """
+    key = me["id"], repo.lower(), number
     with _lock:
-        if key in _acting:
+        if key in _acting or (since and _acted_at.get(key, 0.0) >= since):
             raise Refused("That's already being done. Give it a moment.")
         _acting.add(key)
     try:
@@ -476,24 +565,30 @@ def do(me, token, kind, pr, despite, how="click"):
     try:
         (github.approve if kind == "approve" else github.merge)(token, pr["repo"], pr["number"], pr["head"])
     except ApiError as e:
+        if isinstance(e, SlowDown) or e.message.startswith("Base branch was modified"):      # it wasn't even tried
+            db.run("DELETE FROM {s}.actions WHERE id = %s", (action,))
+            raise Refused(people.BUSY)
         if e.status == 401:
             raise Refused(people.token_rejected(me["id"], token))
-        raise Refused(UNCLEAR if e.status == 0 or e.status >= 500 else f"GitHub refused: {e.message}")
+        raise NotDone(UNCLEAR if e.status == 0 or e.status >= 500 else f"GitHub refused: {e.message}")
     db.run("UPDATE {s}.actions SET done = true WHERE id = %s", (action,))
     _acted(me, kind, pr["repo"], pr["number"])
 
 
 def act(me, kind, repo, number, head, seen):
     """
-    Approve or merge in the person's own name, and return the PR as it is afterwards.
+    Approve or merge in the person's own name, and return the PR with that. What it changes about the rest of the PR,
+    GitHub works out in the moments after; the page reads it again then.
 
     Everything is read again with their token first. Nothing happens when they may
     not do it (Refused), or when the PR has a newer commit than `head`, the one they
     were looking at, or a warning that is not among those they have `seen` (Changed).
     """
     token = people.token_of(me["id"])
-    with one_at_a_time((me["id"], repo, number)):
-        pr = read(me, token, repo, number)
+    with one_at_a_time(me, repo, number):
+        others = _aside.submit(_who_can_approve, me, token, repo)
+        permission, node = look(me, token, repo, number)
+        pr = seen_by(me, permission, node, others.result())
         cannot = pr["you"]["cannotApprove" if kind == "approve" else "cannotMerge"]
         if cannot:
             raise Changed(cannot, pr)
@@ -503,14 +598,7 @@ def act(me, kind, repo, number, head, seen):
         if not set(warnings) <= set(seen):
             raise Changed("Something about it has changed. Check it again.", pr)
         do(me, token, kind, pr, warnings)
-    try:
-        after = read(me, token, repo, number)
-    except Refused:
-        raise Refused(f"It's {'approved' if kind == 'approve' else 'merged'}, but GitHub didn't answer after that. "
-                      "Open the PR again to see how it is now.")
-    if kind == "approve" and after["head"] != head:
-        raise Changed("A new version arrived while you were approving. Your approval is for the one before it.", after)
-    return after
+    return seen_by(me, permission, after(me, kind, node), others.result())
 
 
 def history(me, limit=100):

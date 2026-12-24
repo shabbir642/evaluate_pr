@@ -5,7 +5,12 @@ It is done in the name of everyone who has added a token and not switched it off
 stricter rules than a click (see _held_back). Some of the rules everyone can change for themselves (see Rules). What is
 posted is read from Slack, and how a PR stands from GitHub, at every look: a restart loses nothing, and deleting the
 message takes the request back. How it went is said in the thread under the link.
+
+One thread goes round every few seconds (look_around). It reads the channel and gives every PR that is due to one of the
+workers, so that links don't wait for each other; a PR is never with two of them (_busy). For the PRs that wait for
+something, one light request for all of them together finds those that have changed (_compare).
 """
+import concurrent.futures
 import datetime
 import fnmatch
 import json
@@ -17,27 +22,42 @@ from typing import NamedTuple
 
 import prboard
 
-from . import db, github, people, prs, slack
+from . import crypto, db, github, people, prs, slack
+from .github import ApiError
+from .kept import Kept
 from .people import Refused
 
 log = logging.getLogger("evaluate-pr")
 
 BASE = "uat"
-EVERY = 60                 # seconds between two rounds
-_LATER = 300               # until the next look at a PR that something else than a running check keeps back
-_STEADY = 50               # seconds the checks have to stay green: one job can be done before the next one starts
-_TRIES = 3                 # per person and post, when GitHub keeps refusing; and per reply, when Slack does
-_FRESH = 120               # a link is often posted right after its PR was raised, before the checks have started
+_WORKERS = 8               # PRs that are looked at at the same time
+_MOVING, _STUCK = 5, 20    # seconds between two light looks at a PR: when it waits for checks, and when for a person
+_LATER = 300               # seconds until the next full look when nothing has changed
+_SOON = -1                 # look again in 2 seconds, then in 4, 8 and so on, up to a minute
+_SETTLE = 15               # seconds since the last check ended: one job can be done before the next one starts. On 309
+_STEADY = 50               # real PRs that took 10 at most. _STEADY: when GitHub says that jobs are still to come
+_COUNTED = 20              # seconds that GitHub gets to count an approval, before it's clear that it wants another one
+_TRIES = 3                 # per person and post, when GitHub keeps refusing
+_FRESH = 120               # seconds that the checks of a new version get to start
+_OLD = 10                  # seconds after which a PR is read again before it's merged
+_SAY = 5                   # how often Slack is asked to take a reply, after 15 seconds, then 1, 4 and 16 minutes
+_NOBODY, _TROUBLE = 60, 15          # seconds until the next round when nobody has it on, and when something failed
+_RARELY = 30               # seconds between two changes of a reply that only says what it waits for
 _LISTED = 100              # GitHub lists this many files of a PR; a sensitive one could hide behind them
 
 DONE, STOP, WAIT = "\u2705", "\u23f8\ufe0f", "\u23f3"          # how a reply starts: approved; it needs a person; wait
-_AGAIN = "It couldn't be read just now. The next try is in a minute."
+_AGAIN = "GitHub didn't answer just now. The next try is in a moment."
 
-_lock = threading.Lock()
+_workers = concurrent.futures.ThreadPoolExecutor(_WORKERS + 1, thread_name_prefix="automatic")       # one is for _compare
+_replies = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="replies")       # one after another, as Slack wants
 _wake = threading.Event()
-_people = None             # who has it on, with their tokens; None: ask the database
-_posts = {}                # (repo, number) -> _Post
+_people = Kept(float("inf"))         # who has it on, with their tokens
+_lock = threading.Lock()   # for all of these, and for what a _Post says about when to look at it
+_posts = {}                # (repo in lower case, number) -> _Post
+_busy = set()              # those that a worker has right now
+_comparing = False         # whether _compare is running
 _last = {}                 # github id -> when something was last approved in their name
+_merges = {}               # repo -> Lock: two merges into one branch at once get in each other's way
 _ended = None              # when the last round ended
 
 
@@ -81,15 +101,16 @@ def _in_words(rules):
         f"It's at most {prs._count(rules.files, 'file')} and {prs._count(rules.lines, 'line')}.",
         "It leaves sensitive files alone: migrations, package files, workflows, secrets, Docker and deployment settings."
         + (" If it doesn't, it's only merged, once people have approved it with a click." if rules.sensitive else ""),
-        "It comes from someone in the org, and you wrote none of it.",
+        "It comes from someone in the org, and you didn't raise it. Commits of yours in it are fine.",
         *([f"It isn't in {prs._names(rules.skip)}."] if rules.skip else []),
     ]
 
 
 def complete(wanted):
     """Whether these are all the rules, each of its kind."""
+    kinds = Rules.__annotations__.items()
     return (isinstance(wanted, dict) and wanted.keys() == set(Rules._fields)
-            and all(type(wanted[name]) is (list if kind is tuple else kind) for name, kind in Rules.__annotations__.items())
+            and all(type(wanted[name]) is (list if kind is tuple else kind) for name, kind in kinds)
             and all(isinstance(text, str) for text in wanted["failing"] + wanted["skip"]))
 
 
@@ -109,55 +130,78 @@ def set_rules(me, wanted):
     new = Rules(**{**wanted, "failing": failing, "skip": tuple(dict.fromkeys(repos[name.lower()] for name in skip))})
     own = {name: value for name, value in new._asdict().items() if value != getattr(_rules(), name)}
     db.run("UPDATE {s}.people SET rules = %s::jsonb WHERE github_id = %s", (json.dumps(own), me["id"]))
-    for post in list(_posts.values()):
-        if post.due:
-            post.due = 0.0
+    people.forget(me["id"])
     changed()
 
 
 class _Post:
     """A PR that is linked to in the channel, and how far it is."""
 
-    def __init__(self, at, thread):
-        self.at, self.thread = at, thread        # when it was posted, and where to reply
+    def __init__(self, at, thread, repo, alone):
+        self.at, self.thread, self.repo = at, thread, repo         # when it was posted, where to reply, and its name
+        self.alone = alone         # whether that message links to nothing else
         self.due = 0.0             # when to look at it again; None: it is finished
-        self.green = {}            # {rules: (version, since when all its checks are green under them)}
+        self.again = False         # something has happened to it during the look that is going on
+        self.soon = 0              # how often in a row it was to be looked at again soon
+        self.reader = self.id = self.mark = None       # who read it, GitHub's id for it, and github.mark() of it then
+        self.compared = 0.0        # when it was last compared with that
+        self.gave = 0.0            # when it last got an approval here
+        self.version = None, 0.0   # its latest commit, and since when it has been that, as far as we know
         self.pr, self.text, self.sign = None, "Not looked at yet.", None         # sign: None, when it isn't worth a reply
         self.ours = None           # {(login, version)} approved here without a click
         self.answer = None         # our latest reply: (sign, text, its id)
+        self.said = 0.0            # when that was
         self.failed = None, 0      # what couldn't be said, and how often
+        self.say = None            # when to try to say it again
+        self.read = 0.0            # when GitHub's last answer about it arrived, however long that took
 
 
 # --- who has it on ------------------------------------------------------------------------
 
 def _on():
     """The people who have it on and a token that works. From memory, so that the database can sleep between posts."""
-    global _people
-    with _lock:
-        if _people is None:
-            found = []
-            for i, login, name, approve, merge, own in db.rows(
-                    """SELECT github_id, login, name, approve_since, merge_since, rules FROM {s}.people
-                       WHERE approve_since IS NOT NULL ORDER BY approve_since, github_id"""):
-                try:
-                    token = people.token_of(i)
-                except Refused:
-                    continue
-                found.append({"id": i, "login": login, "name": name, "token": token, "rules": _rules(own),
-                              "approve": approve.timestamp(), "merge": merge and merge.timestamp()})
-            _people = found
-        return _people
+    def ask():
+        writes = {}
+        for i, repo in db.rows(
+                """SELECT r.github_id, lower(r.repo) FROM {s}.repo_rights r JOIN {s}.people p USING (github_id)
+                   WHERE p.approve_since IS NOT NULL AND r.permission = ANY(%s)""", (sorted(github.CAN_APPROVE),)):
+            writes.setdefault(i, set()).add(repo)
+        found = []
+        for i, login, name, approve, merge, own, sealed in db.rows(
+                """SELECT p.github_id, p.login, p.name, p.approve_since, p.merge_since, p.rules, t.sealed
+                   FROM {s}.people p JOIN {s}.tokens t USING (github_id)
+                   WHERE p.approve_since IS NOT NULL AND t.problem IS NULL ORDER BY p.approve_since, p.github_id"""):
+            try:
+                token = crypto.unseal(sealed, i)
+            except crypto.CannotOpen:
+                continue
+            found.append({"id": i, "login": login, "name": name, "token": token, "rules": _rules(own),
+                          "writes": writes.get(i, set()),
+                          "approve": approve.timestamp(), "merge": merge and merge.timestamp()})
+        return found
+    return _people.get("on", ask)
 
 
 def _reload():
-    global _people
+    _people.drop("on")
+
+
+def _poke(key, post):
+    """Look at it now, or once more if somebody is at it. With _lock."""
+    if key in _busy:
+        post.again = True
+    elif post.due is not None:
+        post.due = 0.0
+
+
+def changed(repo=None, number=None):
+    """After someone's switches, rules or token changed, or this PR did here: go by that from now on."""
+    if not repo:
+        _reload()
     with _lock:
-        _people = None
-
-
-def changed():
-    """After someone's switches or token changed: go by that from now on."""
-    _reload()
+        for key, post in _posts.items():
+            if not repo or key == (repo.lower(), number):
+                _poke(key, post)
     _wake.set()
 
 
@@ -168,14 +212,18 @@ def switch(me, approve, merge):
                        merge_since = CASE WHEN %(merge)s THEN coalesce(merge_since, now()) END
                      WHERE github_id = %(id)s""", {"id": me["id"], "approve": approve, "merge": approve and merge}):
         raise Refused("Add your GitHub token first.")
+    people.forget(me["id"])
     changed()
 
 
 def _turns(kind, key, post):
-    """Whose name it can be done in for this post, starting with whoever had their last turn longest ago."""
+    """
+    Whose name it can be done in for this post, starting with whoever had their last turn longest ago. People who
+    couldn't write to the repo when they were last here come at the end: they may be able to by now.
+    """
     return sorted((p for p in _on() if p[kind] and p[kind] <= post.at
-                   and key[0].lower() not in (name.lower() for name in p["rules"].skip)),
-                  key=lambda p: _last.get(p["id"], 0.0))
+                   and key[0] not in (name.lower() for name in p["rules"].skip)),
+                  key=lambda p: (key[0] not in p["writes"], _last.get(p["id"], 0.0)))
 
 
 # --- one PR -------------------------------------------------------------------------------
@@ -201,7 +249,7 @@ def _warnings(pr, kind, rules):
 
 def _held_back(pr, kind, post, rules):
     """Why this PR may not be approved, or merged, under these rules, when to look again, and the sign; or None."""
-    checks, green = pr["checks"], post.green.pop(rules, None)
+    checks, now = pr["checks"], time.time()
     if pr["draft"]:
         return pr["you"]["cannotApprove"], _LATER, STOP
     if pr["base"] != BASE:
@@ -209,31 +257,35 @@ def _held_back(pr, kind, post, rules):
     against, _ = _warnings(pr, kind, rules)
     if against:
         only_wait = against == prs.check_warnings({**checks, "failed": []})
-        return " ".join(against), EVERY if checks["running"] or checks["missing"] else _LATER, WAIT if only_wait else STOP
+        return " ".join(against), _LATER, WAIT if only_wait else STOP
     if pr["conflict"]:
         return f"It conflicts with {BASE}.", _LATER, STOP
     if not checks["passed"] and checks["failed"]:
         return "None of its checks passed.", _LATER, STOP
-    if not checks["passed"] and time.time() - post.at < _FRESH:
-        return "No checks have started on it yet.", EVERY, None
+    fresh = post.version[1] + _FRESH - now
+    if not checks["passed"] and fresh > 0:
+        return "No checks have started on it yet.", fresh, None
     if not checks["passed"] and not rules.unchecked:
         return "No checks ran on it.", _LATER, STOP
     if checks["state"] not in ("passed", "none") and (checks["unlisted"] or not checks["failed"]):
         return "GitHub says that not all of its checks passed.", _LATER, STOP      # one that it doesn't list
+    if checks["unfinished"] and now - checks["endedAt"] < _STEADY:
+        return ("All its checks passed so far. More of them are about to start.",
+                max(_MOVING, checks["endedAt"] + _SETTLE - now), None)
+    if now - checks["endedAt"] < _SETTLE:
+        return ("All its checks passed. It's next, unless another one starts right now.",
+                checks["endedAt"] + _SETTLE - now, None)
     if pr["settling"]:
-        return "GitHub is still working out whether it can be merged.", EVERY, None
-    version, since = green if green and green[0] == pr["head"] else (pr["head"], time.time())
-    post.green[rules] = version, since
-    if time.time() - since < _STEADY:
-        return "All its checks passed. It's next, unless another one starts within a minute.", EVERY, None
+        return "GitHub is still working out whether it can be merged.", _SOON, None
     return None
 
 
-def _missing(pr):
+def _missing(pr, post):
     """How many approvals of the latest version it still needs. The author's own doesn't count."""
     given = sum(p["latest"] and p["counts"] and not p["ownCode"] for p in pr["approvals"]["given"])
     short = max(pr["approvals"]["needed"] or 0, 1) - given
-    return max(short, 1 if pr["approval"] == "needed" else 0)
+    wants_more = pr["approval"] == "needed" and time.time() - post.gave > _COUNTED
+    return max(short, 1 if wants_more else 0)
 
 
 def _approved(pr, post):
@@ -257,217 +309,345 @@ def _told(held, approved):
     return text, min(why[1] for why in held.values()), sign
 
 
-def _go(me, kind, pr, post, notes):
+def _go(me, kind, key, pr, post, notes, read_at):
     """Do it in their name, unless they answered this post already or have switched it off a moment ago."""
-    done, tries = db.row("""SELECT coalesce(bool_or(done), false), count(*) FROM {s}.actions WHERE github_id = %s
-                            AND kind = %s AND repo = %s AND number = %s AND at >= to_timestamp(%s)""",
-                         (me["id"], kind, pr["repo"], pr["number"], post.at))
-    if done:
-        notes.append("The approval it got no longer counts. Post the link again for a new one.")
-    elif tries >= _TRIES:
-        notes.append(f"GitHub refused it {_TRIES} times. Try it with a click.")
-    elif any(p["id"] == me["id"] for p in _turns(kind, (pr["repo"], pr["number"]), post)):
-        try:
-            prs.do(me, me["token"], kind, pr, _warnings(pr, kind, me["rules"])[1], "automatic")
-        except Refused as e:
-            notes.append(str(e))
-            return False
-        log.info("automatic: %s %s #%d as %s", kind, pr["repo"], pr["number"], me["login"])
-        return True
+    with prs.one_at_a_time(me, *key, since=read_at):
+        done, tries = db.row("""SELECT coalesce(bool_or(done), false), count(*) FROM {s}.actions WHERE github_id = %s
+                                AND kind = %s AND lower(repo) = %s AND number = %s AND at >= to_timestamp(%s)""",
+                             (me["id"], kind, *key, post.at))
+        if done:
+            notes.append("The approval it got no longer counts. Post the link again for a new one.")
+        elif tries >= _TRIES:
+            notes.append(f"GitHub refused it {_TRIES} times. Try it with a click.")
+        elif any(p["id"] == me["id"] for p in _turns(kind, key, post)):
+            try:
+                prs.do(me, me["token"], kind, pr, _warnings(pr, kind, me["rules"])[1], "automatic")
+            except prs.NotDone as e:
+                notes.append(str(e))
+                return False
+            log.info("automatic: %s %s #%d as %s, %.0f s after it was posted",
+                     kind, pr["repo"], pr["number"], me["login"], time.time() - post.at)
+            return True
     return False
+
+
+def _approve(me, key, pr, post, notes, read_at):
+    if not _go(me, "approve", key, pr, post, notes, read_at):
+        return False
+    post.gave = time.time()
+    post.ours.add((me["login"], pr["head"]))
+    with _lock:
+        _last[me["id"]] = time.time()
+    return True
+
+
+def _merge(me, key, pr, post, notes, read_at):
+    """As _go. None, when other PRs of the repo came first and this one has to be read again."""
+    with _lock:
+        turn = _merges.setdefault(key[0], threading.Lock())
+    with turn:
+        return _go(me, "merge", key, pr, post, notes, read_at) if time.time() - post.read < _OLD else None
+
+
+def _refused(e):
+    """Whether it may be different the next time. When it's their token that no longer works, they don't have it on."""
+    if str(e) != people.BUSY:
+        _reload()
+    return str(e) != prs.NOT_THERE
 
 
 def _look(key, post):
     """
     One look at a PR, which approves or merges it when it's time. Returns what to say about it, in how many
     seconds to look again (None: there is no more to do), and the sign for the reply (None: nothing to reply yet).
+
+    One of the people reads it. For the others it is the same PR, so GitHub is only asked what they may do in the repo.
     """
     if post.ours is None:
         _recall(key, post)
     asked = _turns("approve", key, post)
-    if not asked and any(p["approve"] <= post.at for p in _on()):
-        return f"Nobody has automatic approval on for {key[0]}.", EVERY, STOP
-    if not asked:
-        return "Posted before anyone had this on.", EVERY, None
-    pr, held, free, gave, notes, unsure = None, {}, False, False, [], set()
+    reader, unsure, read_at = None, False, time.time()
     for me in asked:
-        if me["rules"] in held:
+        try:
+            may, node = prs.look(me, me["token"], *key)
+            reader = me
+            break
+        except Refused as e:       # GitHub isn't answering, or no longer takes their token
+            unsure = _refused(e) or unsure
+    if not asked and any(p["approve"] <= post.at for p in _on()):
+        return f"Nobody has automatic approval on for {post.repo}.", _LATER, STOP
+    if not asked:
+        return "Posted before anyone had this on.", _LATER, None
+    if not reader:
+        return (_AGAIN, _SOON, None) if unsure else ("Nobody with automatic approval on can open it.", _LATER, STOP)
+    post.reader, post.id, post.mark, post.read = reader["id"], node["id"], github.mark(node), time.time()
+
+    def seen_by(me):
+        return prs.seen_by(me, may if me is reader else prs.permission(me, me["token"], key[0]), node)
+
+    pr = post.pr = seen_by(reader)
+    post.repo, now = pr["repo"], time.time()
+    if post.version[0] != pr["head"]:
+        post.version = pr["head"], now if post.version[0] else prs.moment(pr["updatedAt"])
+    if pr["state"] != "open":
+        return pr["you"]["cannotApprove"], None, None
+
+    missing, given, unsure, held, notes, own = _missing(pr, post), 0, False, {}, [], []
+    for me in asked:
+        if given == missing:
+            break
+        if me["rules"] not in held:
+            held[me["rules"]] = _held_back(pr, "approve", post, me["rules"])
+        if held[me["rules"]]:
             continue
         try:
-            with prs.one_at_a_time((me["id"], *key)):
-                pr = post.pr = prs.read(me, me["token"], *key, who=False)
-                if pr["state"] != "open":
-                    return pr["you"]["cannotApprove"], None, None
-                if not _missing(pr):
-                    break
-                why = _held_back(pr, "approve", post, me["rules"])
-                if why:
-                    held[me["rules"]] = why
-                    continue
-                free = True
-                if not pr["you"]["wroteSome"] and not pr["you"]["cannotApprove"] and _go(me, "approve", pr, post, notes):
-                    gave, _last[me["id"]] = True, time.time()
-                    post.ours.add((me["login"], pr["head"]))
-                    pr["approvals"]["given"].append({"login": me["login"], "name": me["name"], "latest": True,
-                                                     "ownCode": False, "counts": True})
-        except Refused as e:       # GitHub isn't answering or no longer takes their token, or they are clicking right now
-            _reload()
-            if str(e) != prs.NOT_THERE:
-                unsure.add(me["rules"])
-    if pr is None:
-        return (_AGAIN, EVERY, None) if unsure else (
-            "Nobody with automatic approval on can open it.", _LATER, STOP)
-    approved = _approved(pr, post)
-    if gave:
-        return approved, EVERY, DONE
-    missing, merging = _missing(pr), _turns("merge", key, post)
-    if not missing and not merging:
-        return approved, None, DONE
-    if missing and held and not free and unsure <= held.keys():
+            if me["login"] in (pr["by"]["login"], pr["raisedBy"]["login"]):       # PR Raiser opens PRs for others
+                own.append(me["name"])
+                continue
+            mine = seen_by(me)
+            if not mine["you"]["cannotApprove"] and _approve(me, key, mine, post, notes, read_at):
+                given += 1
+                node = prs.after(me, "approve", node)
+        except Refused as e:       # as above, or they are clicking right now
+            unsure = _refused(e) or unsure
+    approved = _approved(seen_by(reader), post)
+    if given:
+        return approved, 0, DONE
+    if missing and held and all(held.values()):
         return _told(held, "")
     if missing and (notes or unsure):
         text = notes[0] if notes else _AGAIN
-        return (text, EVERY, None) if text in (_AGAIN, prs.UNCLEAR) else (text, _LATER, STOP)
+        return (text, _SOON, None) if text in (_AGAIN, prs.UNCLEAR) else (text, _LATER, STOP)
     if missing:
         needs = f"It needs {prs._count(missing, 'more approval' if approved else 'approval')}, and nobody"
-        return (f"{approved} {needs} else with automatic approval on can give one." if approved else
-                f"{needs} with automatic approval on can give one."), _LATER, DONE if approved else STOP
+        text = (f"{approved} {needs} else with automatic approval on can give one." if approved else
+                f"{needs} with automatic approval on can give one.")
+        return f"{text} {prs._names(own)} raised it." if own else text, _LATER, DONE if approved else STOP
 
-    held, unsure = {}, set()
+    counting = time.time() - post.gave < _COUNTED       # GitHub may not have counted what it just got
+    merging, unsure, held, blocked = _turns("merge", key, post), False, {}, []
+    if not merging:
+        return approved, _SOON if counting and pr["approval"] == "needed" else None, DONE
     for me in merging:
-        if me["rules"] in held:
+        if me["rules"] not in held:
+            held[me["rules"]] = _held_back(pr, "merge", post, me["rules"])
+        if held[me["rules"]]:
             continue
         try:
-            with prs.one_at_a_time((me["id"], *key)):
-                pr = post.pr = prs.read(me, me["token"], *key, who=False)
-                if pr["state"] != "open":
-                    return pr["you"]["cannotApprove"], None, None
-                why = _held_back(pr, "merge", post, me["rules"])
-                if why:
-                    held[me["rules"]] = why
-                elif pr["you"]["cannotMerge"]:
-                    notes.append(pr["you"]["cannotMerge"])
-                elif _go(me, "merge", pr, post, notes):
-                    return f"{approved} Merged in the name of {me['name']}.", None, DONE
-        except Refused:
-            _reload()
-            unsure.add(me["rules"])
-    if prs.UNCLEAR in notes or (not notes and not unsure <= held.keys()):
-        return _AGAIN, EVERY, None
-    if held and not notes:
-        return _told(held, _approved(pr, post))
-    return " ".join([approved, *notes[:1]]), _LATER, DONE
+            mine = seen_by(me)
+            if mine["you"]["cannotMerge"]:
+                blocked.append(mine["you"]["cannotMerge"])
+                continue
+            merged = _merge(me, key, mine, post, notes, read_at)
+            if merged:
+                return f"{approved} Merged in the name of {me['name']}.", None, DONE
+            if merged is None:
+                return approved, 1, DONE
+        except Refused as e:
+            unsure = _refused(e) or unsure
+    if prs.UNCLEAR in notes or (unsure and not notes + blocked):
+        return _AGAIN, _SOON, None
+    if all(held.values()):
+        return _told(held, approved)
+    if counting and blocked and not notes:
+        return approved, _SOON, DONE
+    return " ".join([approved, *(notes + blocked)[:1]]), _LATER, DONE
 
 
 # --- replying in Slack --------------------------------------------------------------------
 
 def _recall(key, post):
     """What a restart made us forget: in whose name it was approved here, and what the bot has replied."""
-    post.answer = db.row("SELECT sign, text, reply FROM {s}.answers WHERE posted = %s AND repo = %s AND number = %s",
-                         (f"{post.at:.6f}", *key))
-    post.ours = set(db.rows("""SELECT login, sha FROM {s}.actions WHERE kind = 'approve' AND how = 'automatic' AND done
-                               AND repo = %s AND number = %s""", key))
+    found = db.rows("""SELECT login, sha, NULL FROM {s}.actions WHERE kind = 'approve' AND how = 'automatic' AND done
+                       AND lower(repo) = %s AND number = %s
+                       UNION ALL
+                       SELECT sign, text, reply FROM {s}.answers WHERE posted = %s AND lower(repo) = %s AND number = %s""",
+                    (*key, f"{post.at:.6f}", *key))
+    post.answer = next((row for row in found if row[2]), None)
+    post.ours = {row[:2] for row in found if not row[2]}
 
 
-def _reply(key, post, alone):
+def _reply(key, post):
     """
     Say under the link how it stands. A new reply tells whoever posted it that something has happened; when only the
     words have changed, the last one is changed. Waiting is said only as long as nothing else has been.
     """
-    now, before = (post.sign, post.text), post.answer
-    if not post.sign or (before and (before[:2] == now or (post.sign == WAIT and before[0] != WAIT))):
+    with _lock:
+        now, before, post.say = (post.sign, post.text), post.answer, None
+    if not now[0] or (before and (before[:2] == now or (now[0] == WAIT and before[0] != WAIT))):
+        return
+    if before and before[0] == WAIT == now[0] and time.time() - post.said < _RARELY:
+        post.say = post.said + _RARELY          # checks end one after another; that isn't worth a change each time
         return
     tries = post.failed[1] if post.failed[0] == now else 0
-    if tries >= _TRIES:
+    if tries >= _SAY:
         return
-    (repo, number), which = key, "" if alone else f"{key[0]} #{key[1]}: "
+    number, which = key[1], "" if post.alone else f"{post.repo} #{key[1]}: "
     try:
-        reply = slack.reply(post.thread, f"{post.sign} {which}{slack.plain(post.text)} "
-                            f"<{os.environ['PUBLIC_URL']}/#prs/{repo}/{number}|Open it on Evaluate PR>",
-                            before[2] if before and before[0] == post.sign else None)
+        reply = slack.reply(post.thread, f"{now[0]} {which}{slack.plain(now[1])} "
+                            f"<{os.environ['PUBLIC_URL']}/#prs/{post.repo}/{number}|Open it on Evaluate PR>",
+                            before[2] if before and before[0] == now[0] else None)
     except slack.Problem as e:
-        post.failed = now, tries + 1
-        log.warning("automatic: no reply about %s #%d: %s", repo, number, e)
+        if not e.wait:
+            post.failed = now, tries + 1
+        post.say = time.time() + (e.wait or _TROUBLE * 4 ** tries)
+        log.warning("automatic: no reply about %s #%d: %s", post.repo, number, e)
         return
-    post.answer = (*now, reply)
+    post.answer, post.said = (*now, reply), time.time()
     db.run("""INSERT INTO {s}.answers (posted, repo, number, sign, text, reply) VALUES (%s, %s, %s, %s, %s, %s)
               ON CONFLICT (posted, repo, number)
               DO UPDATE SET sign = EXCLUDED.sign, text = EXCLUDED.text, reply = EXCLUDED.reply""",
-           (f"{post.at:.6f}", repo, number, *post.answer))
+           (f"{post.at:.6f}", *key, *post.answer))
 
 
 # --- all of them --------------------------------------------------------------------------
 
+def _handle(key, post):
+    """A worker's job: look at one PR, and say how it stands."""
+    try:
+        text, wait, sign = _look(key, post)
+    except Exception:
+        log.exception("automatic")
+        text, wait, sign = "Something went wrong here. The next try is in a moment.", _SOON, None
+    with _lock:
+        post.text, post.sign, post.compared = text, sign, time.time()
+        post.soon = post.soon + 1 if wait == _SOON else 0
+        if wait == _SOON:
+            wait = min(2 ** post.soon, 60)
+        post.due = None if wait is None else time.time() + wait
+        _busy.discard(key)
+        if post.again:
+            post.again = False
+            _poke(key, post)
+    _wake.set()
+    _replies.submit(_answer, key, post)
+
+
+def _answer(key, post):
+    try:
+        _reply(key, post)
+    except Exception:
+        log.exception("automatic")
+
+
+def _compare(waiting):
+    """Whether something has happened to these PRs, 50 to a request. Those get a full look."""
+    global _comparing
+    try:
+        groups, tokens = {}, {p["id"]: p["token"] for p in _on()}
+        for key, post in waiting:
+            groups.setdefault(tokens.get(post.reader), []).append((key, post))
+        for token, group in groups.items():
+            for i in range(0, len(group), 50):
+                try:
+                    marks = github.marks(token, [post.id for _, post in group[i:i + 50]]) if token else {}
+                except ApiError as e:
+                    log.warning("automatic: comparing: %s", e)
+                    with _lock:
+                        for key, post in group[i:i + 50]:
+                            post.compared += 60
+                            if e.status == 401:         # somebody else has to read it
+                                _poke(key, post)
+                    continue
+                with _lock:
+                    for key, post in group[i:i + 50]:
+                        if marks.get(post.id) != post.mark:
+                            _poke(key, post)
+    finally:
+        with _lock:
+            _comparing = False
+        _wake.set()
+
+
 def look_around():
-    """One round: everything that is linked to in the channel right now and is due for a look."""
+    """
+    One round: whatever is new in the channel, and jobs for the workers. They wake us up when they are done. Returns
+    after how many seconds to go round again if nothing happens.
+    """
+    global _comparing
     if not _on():
-        _posts.clear()
-        return
+        with _lock:
+            _posts.clear()
+        slack.forget()
+        return _NOBODY
     posted = slack.posted()
-    for key in set(_posts) - set(posted):
-        del _posts[key]
-    for key, (at, thread) in sorted(posted.items(), key=lambda item: item[1]):
-        post = _posts.get(key)
-        if post is None or post.at != at:
-            post = _posts[key] = _Post(at, thread)
-        if post.due is not None and time.time() >= post.due:
-            try:
-                post.text, wait, post.sign = _look(key, post)
-            except Exception:
-                log.exception("automatic")
-                post.text, wait, post.sign = "Something went wrong here. The next try is in a few minutes.", _LATER, None
-            post.due = wait and time.time() + wait
-        try:
-            _reply(key, post, alone=[a for a, _ in posted.values()].count(at) == 1)
-        except Exception:
-            log.exception("automatic")
+    now, times = time.time(), [at for at, *_ in posted.values()]
+    with _lock:
+        for key in set(_posts) - set(posted):
+            del _posts[key]
+        for key, (at, thread, repo) in posted.items():
+            if key not in _busy and (key not in _posts or _posts[key].at != at):
+                _posts[key] = _Post(at, thread, repo, alone=times.count(at) == 1)
+        unsaid = [(key, post) for key, post in _posts.items() if post.say and post.say <= now]
+        for _, post in unsaid:
+            post.say = None
+        free = {key: post for key, post in _posts.items() if post.due is not None and key not in _busy}
+        due = sorted((key for key, post in free.items() if post.due <= now), key=lambda key: (free[key].due, free[key].at))
+        jobs = [(key, free[key]) for key in due[:_WORKERS - len(_busy)]]
+        _busy.update(key for key, _ in jobs)
+        waiting = [] if _comparing else [
+            (key, post) for key, post in free.items() if post.due > now and post.mark
+            and now - post.compared >= (_MOVING if post.sign in (None, WAIT) else _STUCK)]
+        for _, post in waiting:
+            post.compared = now
+        _comparing = _comparing or bool(waiting)
+        next_due = min((post.due - now for post in free.values() if post.due > now), default=slack.EVERY)
+    for key, post in jobs:
+        _workers.submit(_handle, key, post)
+    for key, post in unsaid:
+        _replies.submit(_answer, key, post)
+    if waiting:
+        _workers.submit(_compare, waiting)
+    return max(0.05, min(slack.EVERY, next_due))
 
 
 def _loop():
     global _ended
     while True:
         try:
-            look_around()
+            wait = look_around()
         except Exception as e:
             log.warning("automatic: %s", e if isinstance(e, slack.Problem) else type(e).__name__)
+            wait = max(_TROUBLE, getattr(e, "wait", 0))
         _ended = time.time()
-        _wake.wait(EVERY)
+        _wake.wait(wait)
         _wake.clear()
 
 
 def start():
-    """Go around every minute from now on, if Slack is set up. For one process only, or things would be done twice."""
+    """Go round from now on, if Slack is set up. For one process only, or things would be done twice."""
     if slack.ready():
         threading.Thread(target=_loop, name="automatic", daemon=True).start()
 
 
 def state():
     """For /debug."""
-    return {"slack": slack.ready(), "people": len(_people or ()), "posts": len(_posts),
-            "secondsAgo": _ended and round(time.time() - _ended)}
+    with _lock:
+        waiting = sum(post.due is not None for post in _posts.values())
+        return {"slack": slack.ready(), "people": len(_people.peek("on") or ()), "posts": len(_posts),
+                "waiting": waiting, "busy": len(_busy), "secondsAgo": _ended and round(time.time() - _ended)}
 
 
 def switches(me):
     """What this person has on, and whether they said so themselves."""
-    on, merging, chose = db.row("SELECT approve_since, merge_since, chose_at FROM {s}.people WHERE github_id = %s",
-                                (me["id"],)) or (None, None, None)
-    return {"on": on is not None, "merge": merging is not None, "chosen": chose is not None, "channel": slack.channel()}
+    mine = people.known(me["id"]) or {}
+    return {"on": bool(mine.get("approveSince")), "merge": bool(mine.get("mergeSince")), "chosen": bool(mine.get("choseAt")),
+            "channel": slack.channel()}
 
 
 def page(me):
     """This person's switches, the rules, and what is posted in the channel in repos they can see."""
-    problem = None
-    try:
-        slack.posted()
-    except slack.Problem as e:
-        problem = str(e)
-    visible = {r["name"] for r in people.repos(me)["repos"]}
-    posts = sorted(((key, post) for key, post in list(_posts.items()) if key[0] in visible),
-                   key=lambda item: item[1].at, reverse=True)
-    rules = _rules(db.row("SELECT rules FROM {s}.people WHERE github_id = %s", (me["id"],))[0])
-    return {**switches(me), "problem": problem,
+    visible = {r["name"].lower(): r["name"] for r in people.repos(me)["repos"]}
+    with _lock:
+        posts = sorted(((key, post) for key, post in _posts.items() if key[0] in visible),
+                       key=lambda item: item[1].at, reverse=True)
+        moving = any(key in _busy or (post.due is not None and (
+            post.sign in (None, WAIT) or post.due < time.time() + _MOVING)) for key, post in posts)
+    rules = _rules(people.known(me["id"])["rules"])
+    return {**switches(me), "problem": slack.problem(), "moving": moving,
             "rules": _in_words(rules), "own": rules._asdict(), "default": _rules()._asdict(), "posts": [
-                {"repo": repo, "number": number, "url": f"https://github.com/{github.org()}/{repo}/pull/{number}",
+                {"repo": visible[repo], "number": number,
+                 "url": f"https://github.com/{github.org()}/{visible[repo]}/pull/{number}",
                  "title": post.pr and post.pr["title"], "by": post.pr and post.pr["by"]["name"], "text": post.text,
                  "at": datetime.datetime.fromtimestamp(post.at, datetime.timezone.utc)}
                 for (repo, number), post in posts]}

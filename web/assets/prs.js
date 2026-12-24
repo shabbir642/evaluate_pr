@@ -105,8 +105,9 @@ export async function loadPrs(refresh = false) {
   $("#pr-refresh").disabled = true;
   let wait = EVERY;
   try {
-    state.list = await api("/api/prs" + (refresh ? "?refresh=1" : ""));
-    if (state.list.loading) wait = 3000;          // that was the last list; the new one is on its way
+    const list = await api("/api/prs" + (refresh ? "?refresh=1" : ""));
+    if (list.loading) wait = list.prs ? 3000 : 1000;          // that was the last list, or none; the new one is on its way
+    if (list.prs) state.list = list;
     say("");
     draw();
   } catch (error) {

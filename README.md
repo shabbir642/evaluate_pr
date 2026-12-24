@@ -45,11 +45,16 @@ name, and only where GitHub lets them.
   only the repos their own token can open.
 - Automatic approval (`web/automatic.py`) is on by default, merging included, for everyone who adds a token. The page
   says so and has a button to switch it off. PR links that people post in the team's Slack channel are approved and
-  merged in their name, under the rules shown next to the switches: into `uat`, every check green for a minute, none of
-  the engine's gate rules, and none of it their own code. Some of these everyone can change for themselves on the same
-  page: which checks may fail, how big a PR may be, repos to leave out, PRs without checks, and merging PRs with
-  sensitive files once people have approved them. Nothing else counts as asking: no review requests, no messages from
-  apps, no replies in a thread. The bot says how it went in the thread under each link.
+  merged in their name, under the rules shown next to the switches: into `uat`, every check green, none of the engine's
+  gate rules, and not raised by them (commits of theirs in it are fine). Some of these everyone can change for
+  themselves on the same page: which checks may fail, how big a PR may be, repos to leave out, PRs without checks, and
+  merging PRs with sensitive files once people have approved them. Nothing else counts as asking: no review requests,
+  no messages from apps, no replies in a thread. The bot says how it went in the thread under each link.
+- That takes seconds. The channel is read every three seconds, and up to eight PRs are looked at at the same time. A PR
+  waits 15 seconds after its last check, because one job of a workflow can be done before the next one starts; 50 when
+  GitHub says that jobs are still to come. For PRs that wait for something, one small request asks about 50 of them.
+- A PR is never with two threads at once, nothing is approved or merged twice, and merges into one repo take turns.
+  When GitHub or Slack wants to be left alone, that token, or the channel, is.
 - Tokens are stored encrypted. The key (`TOKEN_KEY`) exists only on the server, so the database alone opens none.
 - A token is accepted only from the account that is signed in, and only if it opens the org's private repos.
 - Signing in asks GitHub for no access. It only says who someone is.
@@ -64,10 +69,13 @@ Settings: `DATABASE_URL`, `TOKEN_KEY` (32 random bytes, base64url), `PUBLIC_URL`
 
 Automatic approval also needs `SLACK_BOT_TOKEN` (the bot from "Slack app setup" below, with `groups:history` for a
 private channel or `channels:history` for a public one, `chat:write` for its replies, and invited to the channel),
-`SLACK_CHANNEL` (the channel's id) and `SLACK_CHANNEL_NAME` (what the page calls it). It reads the channel once a
-minute, so `prwatch.py` can run next to it with the same app. `IGNORED_CHECKS` (names or patterns, separated by
-commas) are checks that may fail where the branch doesn't require them, for everyone who hasn't set their own; the
-history says when one did. Run the site as one process, or it would look twice.
+`SLACK_CHANNEL` (the channel's id) and `SLACK_CHANNEL_NAME` (what the page calls it). It reads the channel instead of
+waiting for events, so `prwatch.py` can run next to it with the same app. `IGNORED_CHECKS` (names or patterns,
+separated by commas) are checks that may fail where the branch doesn't require them, for everyone who hasn't set their
+own; the history says when one did.
+
+Run the site as one process with many threads (`gunicorn --workers 1 --threads 48 web.app:app`). What it knows about
+people and PRs is in its memory, and a second process would approve things a second time.
 
 ## Running tests
 

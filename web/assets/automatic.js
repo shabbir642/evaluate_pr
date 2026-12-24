@@ -1,7 +1,7 @@
 /* Automatic approval: the note that it is on, the switches, the rules, and what is posted in the Slack channel. */
 import { $, ago, api, el, link, say } from "./common.js";
 
-const EVERY = 30000;
+const EVERY = 20000, MOVING = 3000;        // the second one while something is about to happen to a PR
 const switches = [$("#auto-on"), $("#auto-merge")];
 let mine = { chosen: true };       // this person's switches: the same object as in what /api/me said
 let again = null;
@@ -118,14 +118,16 @@ function draw({ on, merge, chosen, problem, rules, own, default: byDefault, post
 
 export async function loadAutomatic() {
   clearTimeout(again);
+  let wait = EVERY;
   try {
     const page = await api("/api/automatic");
+    if (page.moving) wait = MOVING;
     if (!saving) draw(page);
     say("");
   } catch (error) {
     say(error.message);
   }
-  again = setTimeout(tick, EVERY);
+  again = setTimeout(tick, wait);
 }
 
 function tick() {

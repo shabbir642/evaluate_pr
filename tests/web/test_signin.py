@@ -1,10 +1,10 @@
 import base64
+import time
 import urllib.parse
 
 import pytest
 
-import prboard
-from web import db, signin
+from web import db, net, signin
 
 
 def start(b):
@@ -88,6 +88,15 @@ def test_a_session_ends(signed_in):
     assert db.row("SELECT count(*) FROM {s}.sessions")[0] == 1
 
 
+def test_a_session_ends_on_time_although_it_is_in_memory(signed_in):
+    b = signed_in()
+    db.run("UPDATE {s}.sessions SET expires_at = now() + interval '0.4 seconds'")
+    signin._sessions.clear()
+    assert b.get("/api/me").status_code == 200
+    time.sleep(0.45)
+    assert b.get("/api/me").status_code == 401
+
+
 @pytest.mark.parametrize("origin", [None, "https://evil.test", "https://evaluate-pr.test.evil.test"])
 def test_other_sites_cannot_act_for_someone(signed_in, origin):
     b = signed_in()
@@ -107,12 +116,12 @@ def test_signed_out_people_get_the_sign_in_page_and_no_data(browser):
 def test_the_exchange_as_github_wants_it(monkeypatch):
     asked = []
 
-    def answer(url, headers, method="GET", data=None, timeout=None):
+    def answer(method, url, headers, data=None, again=True):
         asked.append((method, url, headers))
         if url.endswith("/user"):
             return {"id": 9, "login": "ana", "name": "Ana", "avatar_url": "https://a.test/9"}, {}
         return {"access_token": "gho_once"}, {}
-    monkeypatch.setattr(prboard, "_request", answer)
+    monkeypatch.setattr(net, "ask", answer)
     assert signin.finish("code", "s", "s.verifier") == {"id": 9, "login": "ana", "name": "Ana", "avatar": "https://a.test/9"}
     (method, url, headers), (_, user, user_headers) = asked
     assert (method, url) == ("POST", "https://github.com/login/oauth/access_token")
@@ -122,7 +131,7 @@ def test_the_exchange_as_github_wants_it(monkeypatch):
 
 def test_an_answer_that_is_not_json_is_a_failed_sign_in(monkeypatch):
     def garbage(*_, **__):
-        raise ValueError("Expecting value")
-    monkeypatch.setattr(prboard, "_request", garbage)
+        raise net.ApiError(502, "That wasn't JSON")
+    monkeypatch.setattr(net, "ask", garbage)
     with pytest.raises(signin.Failed):
         signin.finish("code", "s", "s.verifier")

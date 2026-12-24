@@ -13,6 +13,7 @@ import urllib.parse
 
 from . import db, github
 from .github import ApiError
+from .kept import Kept
 
 DAYS = 7
 SESSION_COOKIE = "__Host-evaluate-pr"
@@ -74,13 +75,23 @@ def open_session(person):
     return sid
 
 
+_sessions = Kept(lambda session: min(300, session[1]) if session else 0)       # its hash -> (person, seconds left)
+
+
 def who(sid):
     """The person this session belongs to, or None."""
-    r = sid and db.row("""SELECT github_id, login, name, avatar FROM {s}.sessions
-                          WHERE id_hash = %s AND expires_at > now()""", (_hash(sid),))
-    return {"id": r[0], "login": r[1], "name": r[2], "avatar": r[3]} if r else None
+    if not sid:
+        return None
+
+    def ask():
+        r = db.row("""SELECT github_id, login, name, avatar, extract(epoch FROM expires_at - now())::float
+                      FROM {s}.sessions WHERE id_hash = %s AND expires_at > now()""", (_hash(sid),))
+        return r and ({"id": r[0], "login": r[1], "name": r[2], "avatar": r[3]}, r[4])
+    session = _sessions.get(_hash(sid), ask)
+    return session and session[0]
 
 
 def close_session(sid):
     if sid:
         db.run("DELETE FROM {s}.sessions WHERE id_hash = %s", (_hash(sid),))
+        _sessions.drop(_hash(sid))

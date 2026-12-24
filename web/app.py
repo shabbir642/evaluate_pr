@@ -93,6 +93,11 @@ def create_app():
 
     @app.get("/")
     def page():
+        if g.me:
+            try:
+                prs.renew(g.me)         # the page asks for it in a moment
+            except people.Refused:
+                pass                    # no token yet
         return send_from_directory(os.path.join(HERE, "pages"), "app.html" if g.me else "signin.html")
 
     @app.get("/assets/<name>")
@@ -204,7 +209,9 @@ def create_app():
         if not (REPO.fullmatch(repo) and isinstance(head, str) and isinstance(seen, list)
                 and all(isinstance(s, str) for s in seen)):
             return _error(400, "That request was incomplete. Reload the page and try again.")
-        return jsonify(prs.act(g.me, kind, repo, number, head, seen))
+        pr = prs.act(g.me, kind, repo, number, head, seen)
+        automatic.changed(repo, number)
+        return jsonify(pr)
 
     @app.errorhandler(prs.Changed)
     def changed(e):

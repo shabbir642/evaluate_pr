@@ -1,5 +1,6 @@
 """Opening one PR, approving it and merging it."""
 import threading
+import time
 
 import pytest
 from conftest import repo
@@ -31,11 +32,12 @@ def test_one_pr_in_full(gh, ana):
     assert (d["repo"], d["number"], d["base"], d["head"], d["state"], d["by"]["name"]) == ("api", 1, "uat", "v1", "open", "Cleo")
     assert d["approvals"]["needed"] == 2 and d["approval"] == "approved"
     assert [(p["name"], p["latest"], p["ownCode"]) for p in d["approvals"]["given"]] == [("Ben", False, False), ("Cleo", True, True)]
+    assert 3590 < time.time() - d["checks"].pop("endedAt") < 3610 and d["checks"].pop("unfinished") is True
     assert d["checks"] == {"failed": [{"name": "lint", "url": "https://ci.test/lint", "required": False}],
                            "running": [{"name": "e2e", "url": "https://ci.test/e2e", "required": True}],
                            "missing": [], "passed": 1, "skipped": 0, "unlisted": 0, "state": "failed"}
     assert [p["name"] for p in d["canApprove"]] == ["Ana", "Ben"] and (d["files"], d["lines"]) == (3, 1200)
-    assert d["you"] == {"ownCode": False, "wroteSome": False, "approved": None, "cannotApprove": None,
+    assert d["you"] == {"ownCode": False, "approved": None, "cannotApprove": None,
                         "cannotMerge": "It can't be merged yet: a required check is still running: e2e."}
 
 
@@ -150,8 +152,9 @@ def test_approving_is_done_in_your_name_for_the_version_you_saw(gh, ana):
     gh.pr("api", needed=2)
     r = act(ana, "approve")
     assert r.status_code == 200 and gh.writes == [("ana", "reviews", "api", 1, {"event": "APPROVE", "commit_id": "v1"})]
-    assert r.json["you"]["approved"] == "latest" and "1 more approval" in r.json["you"]["cannotMerge"]
-    assert r.json["approval"] == "needed"
+    assert r.json["you"]["approved"] == "latest" and r.json["you"]["cannotApprove"] == "You've approved it."
+    assert r.json["settling"] is True and "1 more approval" in look(ana)["you"]["cannotMerge"]       # so the page looks again
+    assert [p["name"] for p in r.json["approvals"]["given"]] == ["ana"]
     [item] = ana.get("/api/history").json["items"]
     assert (item["name"], item["kind"], item["repo"], item["number"], item["base"], item["ownCode"], item["despite"]) == (
         "ana", "approve", "api", 1, "uat", False, [])
@@ -194,8 +197,8 @@ def test_a_warning_that_is_new_since_you_looked_stops_it(gh, ana):
 def test_a_version_that_arrives_in_between_is_pointed_out(gh, ana):
     gh.pr("api")
     gh.before_write = lambda p: p.push("v2")
-    r = act(ana, "approve")
-    assert r.status_code == 409 and "the one before it" in r.json["message"] and r.json["pr"]["you"]["approved"] == "older"
+    assert act(ana, "approve").status_code == 200 and gh.writes[0][-1]["commit_id"] == "v1"
+    assert look(ana)["you"]["approved"] == "older"                      # which the page asks for right after
     gh.pr("api", 2, approvals=[("ben", "v1")])
     gh.before_write = lambda p: p.push("v2")
     r = act(ana, "merge", 2)
@@ -211,13 +214,22 @@ def test_what_github_did_not_confirm_is_not_history(gh, ana, status, says):
     assert db.row("SELECT kind, done FROM {s}.actions") == ("approve", False)          # but the attempt is on record
 
 
-@pytest.mark.parametrize("kind, says", [("approve", "It's approved, but"), ("merge", "It's merged, but")])
-def test_it_went_through_but_github_went_quiet(gh, ana, kind, says):
+@pytest.mark.parametrize("kind", ["approve", "merge"])
+def test_the_answer_doesnt_wait_for_another_look(gh, ana, kind):
     gh.pr("api", needed=0, approvals=[("ben", "v1")])
-    gh.before_write = lambda p: gh.broken.update(OnePR=[502])
     r = act(ana, kind)
-    assert r.status_code == 422 and r.json["message"].startswith(says) and len(gh.writes) == 1
+    assert r.status_code == 200 and gh.asked("OnePR") == 1 and len(gh.writes) == 1
     assert ana.get("/api/history").json["items"][0]["kind"] == kind
+
+
+@pytest.mark.parametrize("kind", ["approve", "merge"])
+def test_when_github_wants_us_to_slow_down(gh, ana, kind):
+    """It wasn't even tried then, so nothing is on record, and trying again is fine."""
+    gh.pr("api", needed=0, approvals=[("ben", "v1")])
+    gh.broken["slow down"] = [30]
+    r = act(ana, kind)
+    assert r.status_code == 422 and "Try again" in r.json["message"] and db.rows("SELECT 1 FROM {s}.actions") == []
+    assert act(ana, kind).status_code == 200
 
 
 def test_a_double_click_approves_once(gh, ana):
