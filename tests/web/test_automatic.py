@@ -373,10 +373,16 @@ def test_a_pr_that_nobody_posted_is_left_alone(gh, ana, channel):
     assert gh.writes == [] and gh.asked("OnePR") == 0 and posts(ana) == []
 
 
+PR = "https://github.com/acme/api/pull/1"
+
+
 @pytest.mark.parametrize("more", [
-    {"bot_id": "B1"}, {"app_id": "A1"}, {"subtype": "bot_message"}, {"subtype": "channel_topic"},
-    {"text": "https://github.com/other/api/pull/1"}, {"text": "acme/api#1"}, {"text": None}])
-def test_only_links_that_people_post_count(gh, ana, channel, more):
+    {"subtype": "channel_topic"}, {"subtype": "pinned_item"},
+    {"text": "https://github.com/other/api/pull/1"}, {"text": "acme/api#1"}, {"text": None},
+    {"text": "https://github.com/acme/api", "blocks": [{"text": "/pull/1"}]}, {"text": "https://github.com/acme/api\n/pull/1"},
+    {"text": "look", "attachments": [{"from_url": "https://example.com", "text": f"needs {PR}"}]},             # previews of links
+    {"text": "look", "attachments": [{"original_url": "https://example.com", "fields": [{"value": PR}]}]}])
+def test_what_isnt_a_posted_link(gh, ana, channel, more):
     gh.pr("api")
     channel.post("api/1", **more)
     channel.rounds(4)
@@ -385,7 +391,11 @@ def test_only_links_that_people_post_count(gh, ana, channel, more):
 
 @pytest.mark.parametrize("more", [
     {"subtype": "file_share"}, {"subtype": "thread_broadcast"}, {"text": "https://github.com/ACME/api/pull/1/files look"},
-    {"text": "<@U2> <https://github.com/acme/api/pull/1#discussion_r1>"}])
+    {"text": "<@U2> <https://github.com/acme/api/pull/1#discussion_r1>"}, {"subtype": "me_message"},
+    {"app_id": "A1", "mcp_app": True}, {"app_id": "A1", "bot_id": "B1"}, {"subtype": "bot_message", "user": None, "bot_id": "B1"},   # with, or by, an app
+    {"text": "A new PR", "bot_id": "B1", "blocks": [{"type": "actions", "elements": [{"type": "button", "url": PR}]}]},
+    {"text": None, "bot_id": "B1", "attachments": [{"title": "A new PR", "title_link": PR}]},
+    {"text": "", "attachments": [{"is_msg_unfurl": True, "from_url": "https://acme.slack.com/archives/C2/p1", "text": f"<{PR}>"}]}])   # forwarded
 def test_ways_to_post_a_link(gh, ana, channel, more):
     gh.pr("api")
     channel.post("api/1", **more)

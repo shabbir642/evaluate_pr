@@ -1,4 +1,4 @@
-"""PR links that people post in the team's Slack channel, and replies under them, both as the Evaluate PR bot."""
+"""PR links that are posted in the team's Slack channel, and replies under them, both as the Evaluate PR bot."""
 import os
 import threading
 import time
@@ -13,7 +13,8 @@ HOURS = 24                 # how long a link counts
 EVERY = 3                  # seconds between two looks for new messages: Slack allows 50 a minute
 _WHOLE = 60                # and between two at the whole day, for what was edited or deleted
 _OVERLAP = 5               # seconds that are read again, in case messages show up in another order
-_BY_PEOPLE = (None, "file_share", "thread_broadcast")       # Slack's kinds of messages that a person wrote
+# Slack's kinds of messages that somebody, or an app, has posted. The others say that someone joined, say.
+_POSTS = (None, "file_share", "thread_broadcast", "me_message", "bot_message")
 
 _lock = threading.Lock()
 _next = 0.0                # when the next message may be written
@@ -79,20 +80,38 @@ def plain(text):
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _texts(x):
+    """Every piece of text in something that Slack sends, however deep."""
+    if isinstance(x, str):
+        yield x
+    elif isinstance(x, (dict, list)):
+        for y in x.values() if isinstance(x, dict) else x:
+            yield from _texts(y)
+
+
+def _links(m):
+    """
+    {(repo in lower case, number): (when, thread, repo)} for the org's PRs that a message links to, no matter who or what
+    posted it. Apps can have their links in blocks or attachments, and a message that somebody forwards is an attachment
+    too. So are the previews of links, which don't count: the description of a PR can mention other PRs.
+    """
+    if m.get("subtype") not in _POSTS:
+        return {}
+    added = [a for a in m.get("attachments") or [] if a.get("is_msg_unfurl") or not (a.get("from_url") or a.get("original_url"))]
+    found = prboard.GITHUB_PR_URL_RE.findall("\n".join(_texts([m.get("text"), m.get("blocks"), added])))
+    return {(repo.lower(), int(number)): (float(m["ts"]), m.get("thread_ts") or m["ts"], repo)
+            for owner, repo, number in found if owner.lower() == github.org().lower()}
+
+
 def _read(oldest):
-    """({(repo in lower case, number): (when, thread, repo)}, when the newest message was written) since then."""
+    """(the links that were posted since then, when the newest message was written)"""
     links, newest, cursor = {}, 0.0, ""
     while True:
         got = _history(oldest, cursor)
         for m in got["messages"]:
             newest = max(newest, float(m["ts"]))
-            if m.get("subtype") not in _BY_PEOPLE or m.get("bot_id") or m.get("app_id"):
-                continue
-            for owner, repo, number in prboard.GITHUB_PR_URL_RE.findall(m.get("text") or ""):
-                if owner.lower() == github.org().lower():
-                    key = repo.lower(), int(number)
-                    this = float(m["ts"]), m.get("thread_ts") or m["ts"], repo
-                    links[key] = max(links.get(key, this), this)
+            for key, this in _links(m).items():
+                links[key] = max(links.get(key, this), this)
         cursor = (got.get("response_metadata") or {}).get("next_cursor")
         if not cursor:
             return links, newest
@@ -101,8 +120,8 @@ def _read(oldest):
 def posted():
     """
     {(repo in lower case, number): (when, the thread to reply in, the repo as they spelled it)} for the org's PRs that
-    people linked to in the channel in the last HOURS hours; the last time, when it was more than once. Apps don't
-    count, and neither do replies in a thread. Asks Slack at most every EVERY seconds, and mostly only for what is new.
+    were linked to in the channel in the last HOURS hours; the last time, when it was more than once. Replies in a
+    thread don't count. Asks Slack at most every EVERY seconds, and mostly only for what is new.
     """
     with _lock:
         now, k = time.time(), _kept

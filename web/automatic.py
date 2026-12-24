@@ -1,5 +1,5 @@
 """
-Approving, and merging, without a click: only PRs that people link to in the team's Slack channel.
+Approving, and merging, without a click: only PRs that are linked to in the team's Slack channel.
 
 It is done in the name of everyone who has added a token and not switched it off, for links posted since then, and under
 stricter rules than a click (see _held_back). Some of the rules everyone can change for themselves (see Rules). What is
