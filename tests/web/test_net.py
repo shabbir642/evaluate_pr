@@ -48,13 +48,9 @@ def server(monkeypatch):
 
 def test_the_connection_stays_open(server):
     for _ in range(3):
-        assert net.ask("GET", server.url + "/a", {}) == ({"ok": True}, {**_headers(server), "content-length": "12"})
-    assert len({port for _, _, port, *_ in server.seen}) == 1
-
-
-def _headers(server):
-    _, got = net.ask("GET", server.url, {})
-    return got
+        got, headers = net.ask("GET", server.url + "/a", {})
+        assert got == {"ok": True} and headers["content-length"] == "12"
+    assert len(server.seen) == 3 and len({port for _, _, port, *_ in server.seen}) == 1
 
 
 def test_what_is_sent(server):
