@@ -367,8 +367,8 @@ def test_a_failure_that_github_does_not_list(gh, member, channel, monkeypatch):
 
 
 @pytest.mark.parametrize("what, why", [
-    (dict(by="ana"), " Ana raised it."), (dict(author="ana"), " Ana raised it."), (dict(repo="docs"), "")])
-def test_never_in_the_name_of_whoever_raised_it_or_may_not(gh, ana, channel, what, why):
+    (dict(by="ana", author="ana"), " Ana raised it."), (dict(author="ana"), " Ana raised it."), (dict(repo="docs"), "")])
+def test_never_in_the_name_of_whoever_opened_it_or_may_not(gh, ana, channel, what, why):
     p = gh.pr(**{"repo": "api", **what})
     channel.post(f"{p.repo}/1")
     channel.rounds(7)
@@ -383,7 +383,7 @@ def test_commits_of_ones_own_in_it_make_no_difference(gh, member, channel):
     channel.post("api/1")
     channel.rounds()
     assert done(gh)[0] == ("ben", "reviews", 1, "v1") and p.state == "MERGED"
-    assert "authors" not in prs.github._ONE and "Commits of yours in it are fine" in " ".join(b.get("/api/automatic").json["rules"])
+    assert "authors" not in prs.github._ONE and "Your own code in it is fine" in " ".join(b.get("/api/automatic").json["rules"])
 
 
 # --- what counts as asking ------------------------------------------------------------
@@ -479,11 +479,38 @@ def test_people_take_turns_and_stop_when_it_has_enough(gh, member, channel):
     assert said(b).startswith("Approved in the name of ")
 
 
-def test_an_approval_that_only_its_author_gave_is_not_enough(gh, ana, channel):
-    gh.pr("api", approvals=[("cleo", "v1")])
+def test_the_forks_owner_counts_when_a_colleague_opened_it(gh, member, channel):
+    """Cleo wrote it, Ben opened it for Cleo. With Cleo's own approval, one more is enough."""
+    for i, login in enumerate(("ana", "ben", "cleo"), 1):
+        on(member(i, login, repo("api")), merge=True)
+    p = gh.pr("api", author="ben", needed=2, approvals=[("cleo", "v1")])
     channel.post("api/1")
+    channel.rounds()
+    assert [d[:2] for d in done(gh)] == [("ana", "reviews"), (gh.writes[1][0], "merge")] and p.state == "MERGED"
+
+
+def test_the_forks_owner_is_the_last_to_be_asked(gh, member, channel):
+    for i, login in enumerate(("cleo", "ana", "ben"), 1):
+        on(member(i, login, repo("api")))
+    gh.pr("api")
+    gh.pr("api", 2, needed=3)
+    channel.post("api/1", ago=31)
+    channel.post("api/2", ago=30)
     channel.rounds(3)
-    assert done(gh) == [("ana", "reviews", 1, "v1")]
+    assert [who for who, _, number, _ in done(gh) if number == 1] == ["ana"]
+    assert [who for who, _, number, _ in done(gh) if number == 2] == ["ben", "ana", "cleo"]
+
+
+@pytest.mark.parametrize("approvals", [[], [("cleo", "v1")]])
+def test_merged_when_nobody_but_the_forks_owner_has_approved_it(gh, member, channel, approvals):
+    """One approval is enough here, and nobody else is there to give it. The history says so."""
+    b = on(member(1, "cleo", repo("api")), merge=True)
+    p = gh.pr("api", approvals=approvals)
+    channel.post("api/1")
+    channel.rounds(2)
+    assert p.state == "MERGED" and channel.said()[-1].endswith("Merged in the name of cleo.")
+    merged = b.get("/api/history").json["items"][0]
+    assert merged["kind"] == "merge" and merged["ownCode"] and merged["despite"] == ["Only the person who wrote it has approved it."]
 
 
 def test_neither_is_one_from_someone_without_write_access(gh, ana, channel):
@@ -757,7 +784,7 @@ def test_what_someone_keeps_out(gh, member, channel, monkeypatch, rule, says):
     dict(labels=["WIP"]), dict(size=(101, 20)), dict(checks=[("build", "failed", True), ("lint", "passed", False)]),
     dict(checks=[("build", "running", False)]), dict(expected=["e2e"]), dict(hidden=["failed"]), dict(checks=[("lint", "failed", False)]),
     dict(checks=[("docs", "skipped", False)], hidden=["failed"]), dict(files=["package.json"], approvals=[]), dict(files=["package.json"], approvals=[("ben", "v0")]),
-    dict(by="ana", approvals=[]), dict(author="ana", approvals=[])])
+    dict(by="ana", author="ana", approvals=[]), dict(author="ana", approvals=[])])
 def test_what_nobody_can_let_through(gh, member, channel, pr):
     b = on(member(1, "ana", repo("api")), merge=True)
     own(b, failing=["*"], lines=100000, unchecked=True, sensitive=True)

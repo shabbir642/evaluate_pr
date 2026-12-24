@@ -342,6 +342,7 @@ def _checks(node, required):
 
 
 SENSITIVE = "It changes sensitive files"
+ONLY_OWN = "Only the person who wrote it has approved it."
 
 
 def size_warning(files, lines):
@@ -457,7 +458,7 @@ def _details(me, permission, node, can_approve):
     if not current:
         merging.append("Nobody has approved the latest version.")
     elif all(p["ownCode"] for p in current):
-        merging.append("Only the person who wrote it has approved it.")
+        merging.append(ONLY_OWN)
     merging += [f for f in flags if "on hold" in f]
 
     return {

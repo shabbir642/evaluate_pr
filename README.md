@@ -46,11 +46,13 @@ name, and only where GitHub lets them.
 - Automatic approval (`web/automatic.py`) is on by default, merging included, for everyone who adds a token. The page
   says so and has a button to switch it off. PR links that are posted in the team's Slack channel are approved and
   merged in their name, under the rules shown next to the switches: into `uat`, every check green, none of the engine's
-  gate rules, and not raised by them (commits of theirs in it are fine). Some of these everyone can change for
-  themselves on the same page: which checks may fail, how big a PR may be, repos to leave out, PRs without checks, and
-  merging PRs with sensitive files once people have approved them. Every link counts, whoever or whatever posts it: a
-  person, an app or an AI assistant, in the channel or in a thread of the last day. Nothing else does, a review request
-  for example. The bot says how it went in the thread under each link.
+  gate rules, and not opened by them. Some of these everyone can change for themselves on the same page: which checks may
+  fail, how big a PR may be, repos to leave out, PRs without checks, and merging PRs with sensitive files once people
+  have approved them.
+- Their own code in it is fine, as on GitHub. When a colleague opened the PR, an approval from the owner of the fork
+  counts like any other. The owner is the last to be asked, and the history says when nobody else has approved it.
+- Every link counts, whoever or whatever posts it: a person, an app or an AI assistant, in the channel or in a thread of
+  the last day. Nothing else does, a review request for example. The bot says how it went in the thread under each link.
 - That takes seconds. The channel is read every three seconds (threads once a minute, when someone has written there),
   and up to eight PRs are looked at at the same time. A PR
   waits 15 seconds after its last check, because one job of a workflow can be done before the next one starts; 50 when

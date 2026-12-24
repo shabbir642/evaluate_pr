@@ -101,7 +101,7 @@ def _in_words(rules):
         f"It's at most {prs._count(rules.files, 'file')} and {prs._count(rules.lines, 'line')}.",
         "It leaves sensitive files alone: migrations, package files, workflows, secrets, Docker and deployment settings."
         + (" If it doesn't, it's only merged, once people have approved it with a click." if rules.sensitive else ""),
-        "It comes from someone in the org, and you didn't raise it. Commits of yours in it are fine.",
+        "It comes from someone in the org, and you didn't open it. Your own code in it is fine.",
         *([f"It isn't in {prs._names(rules.skip)}."] if rules.skip else []),
     ]
 
@@ -241,7 +241,7 @@ def _warnings(pr, kind, rules):
     for warning in dict.fromkeys(pr["warnings"]["approve"] + pr["warnings"][kind] + [big] * too_big):
         if warning in prs.check_warnings(checks):
             continue
-        fine = not too_big if warning == big else (
+        fine = not too_big if warning == big else warning == prs.ONLY_OWN or (
             kind == "merge" and rules.sensitive and warning.startswith(prs.SENSITIVE))
         (despite if fine else against).append(warning)
     return against, despite
@@ -281,8 +281,8 @@ def _held_back(pr, kind, post, rules):
 
 
 def _missing(pr, post):
-    """How many approvals of the latest version it still needs. The author's own doesn't count."""
-    given = sum(p["latest"] and p["counts"] and not p["ownCode"] for p in pr["approvals"]["given"])
+    """How many approvals of the latest version it still needs. As on GitHub, one from whoever wrote the code counts."""
+    given = sum(p["latest"] and p["counts"] for p in pr["approvals"]["given"])
     short = max(pr["approvals"]["needed"] or 0, 1) - given
     wants_more = pr["approval"] == "needed" and time.time() - post.gave > _COUNTED
     return max(short, 1 if wants_more else 0)
@@ -393,6 +393,7 @@ def _look(key, post):
         return pr["you"]["cannotApprove"], None, None
 
     missing, given, unsure, held, notes, own = _missing(pr, post), 0, False, {}, [], []
+    asked.sort(key=lambda p: p["login"] == pr["by"]["login"])       # whoever wrote it is the last to be asked
     for me in asked:
         if given == missing:
             break
@@ -401,7 +402,7 @@ def _look(key, post):
         if held[me["rules"]]:
             continue
         try:
-            if me["login"] in (pr["by"]["login"], pr["raisedBy"]["login"]):       # PR Raiser opens PRs for others
+            if me["login"] == pr["raisedBy"]["login"]:       # GitHub takes no approval from whoever opened it
                 own.append(me["name"])
                 continue
             mine = seen_by(me)
