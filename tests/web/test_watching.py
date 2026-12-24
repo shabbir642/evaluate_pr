@@ -67,6 +67,85 @@ def test_messages_that_show_up_in_another_order(gh, ana, channel):  # noqa: F811
     assert len(gh.writes) == 1
 
 
+def test_a_link_in_a_thread(gh, ana, channel):  # noqa: F811
+    parent = channel.post(ago=40)
+    channel.rounds(seconds=3)
+    gh.pr("api")
+    reply = channel.post("api/1", ago=-channel.ahead, thread_ts=parent["ts"])
+    channel.rounds(21, seconds=3)
+    assert done(gh) == [("ana", "reviews", 1, "v1")]
+    assert [(r["thread"], r["text"].partition(" <")[0]) for r in channel.replies] == [(parent["ts"], f"{OK}Approved in the name of Ana.")]
+    channel.threads.remove(reply)                       # taking it back works as in the channel
+    channel.rounds(21, seconds=3)
+    assert posts(ana) == []
+
+
+def test_a_thread_is_read_only_when_someone_has_written_there(gh, ana, channel):  # noqa: F811
+    gh.pr("api", base="master")
+    parent = channel.post("api/1")
+    channel.rounds(3)
+    assert len(channel.replies) == 1 and channel.thread_reads == []           # only the bot has
+    channel.post(ago=5, thread_ts=parent["ts"])
+    channel.rounds(3)
+    assert channel.thread_reads == [parent["ts"]]
+    channel.post(ago=4, thread_ts=parent["ts"], app_id="A1")
+    channel.rounds(3)
+    assert channel.thread_reads == [parent["ts"]] * 2 and channel.asked_who <= 1
+    slack.forget()
+    channel.rounds()
+    assert channel.thread_reads == [parent["ts"]] * 3
+
+
+def test_what_the_bot_itself_writes_asks_for_nothing(gh, ana, channel):  # noqa: F811
+    parent = channel.post(ago=40)
+    channel.post(ago=20, thread_ts=parent["ts"])
+    channel.replies.append({"ts": "r1", "thread": parent["ts"], "text": "https://github.com/acme/api/pull/1", "changed": 0})
+    gh.pr("api")
+    channel.rounds(3)
+    assert channel.thread_reads and gh.writes == [] and posts(ana) == []
+
+
+@pytest.mark.parametrize("wait", [0, 100])
+def test_a_thread_that_cant_be_read_stops_nothing(gh, ana, channel, wait):  # noqa: F811
+    old, new = channel.post(ago=50), channel.post(ago=40)
+    for parent in (old, new):
+        channel.post(ago=30, thread_ts=parent["ts"])
+    gh.pr("api")
+    gh.pr("api", 2)
+    channel.post("api/2", ago=20, thread_ts=old["ts"])
+    channel.post("api/1", ago=20)
+    channel.thread_error = slack.Problem("Slack isn't answering right now.", wait)
+    channel.rounds(seconds=3)
+    assert done(gh) == [("ana", "reviews", 1, "v1")] and len(channel.thread_reads) == 1       # the other one isn't even tried
+    assert ana.get("/api/automatic").json["problem"] is None
+    channel.thread_error = None
+    channel.rounds(20, seconds=3)
+    assert len(gh.writes) == (1 if wait else 2)                                               # as long as Slack wants
+    channel.rounds(20, seconds=3)
+    assert len(gh.writes) == 2
+
+
+def test_a_thread_that_cant_be_read_again_stays_as_it_was(gh, ana, channel):  # noqa: F811
+    parent = channel.post(ago=40)
+    gh.pr("api", base="master")
+    channel.post("api/1", ago=30, thread_ts=parent["ts"])
+    channel.rounds(2)
+    channel.thread_error = slack.Problem("Slack says: no.")
+    channel.post(ago=5, thread_ts=parent["ts"])
+    channel.rounds(2)
+    assert len(channel.thread_reads) > 1 and [p["number"] for p in ana.get("/api/automatic").json["posts"]] == [1]
+
+
+def test_threads_are_forgotten_after_a_day(gh, ana, channel):  # noqa: F811
+    parent = channel.post(ago=40)
+    channel.post(ago=30, thread_ts=parent["ts"])
+    channel.rounds()
+    assert list(slack._threads) == [parent["ts"]]
+    channel.ahead += 24 * 3600
+    channel.rounds()
+    assert slack._threads == {}
+
+
 def test_new_replies_are_a_second_apart(channel):  # noqa: F811
     began = channel.time()
     ids = [slack.reply("1.0", f"text {n}") for n in range(4)]

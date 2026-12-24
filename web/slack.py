@@ -1,4 +1,5 @@
 """PR links that are posted in the team's Slack channel, and replies under them, both as the Evaluate PR bot."""
+import logging
 import os
 import threading
 import time
@@ -11,14 +12,17 @@ from . import github, net
 
 HOURS = 24                 # how long a link counts
 EVERY = 3                  # seconds between two looks for new messages: Slack allows 50 a minute
-_WHOLE = 60                # and between two at the whole day, for what was edited or deleted
+_WHOLE = 60                # and between two at the whole day, for threads and for what was edited or deleted
 _OVERLAP = 5               # seconds that are read again, in case messages show up in another order
 # Slack's kinds of messages that somebody, or an app, has posted. The others say that someone joined, say.
 _POSTS = (None, "file_share", "thread_broadcast", "me_message", "bot_message")
 
+log = logging.getLogger("evaluate-pr")
 _lock = threading.Lock()
 _next = 0.0                # when the next message may be written
-_kept = {"links": {}, "newest": 0.0, "whole": 0.0, "looked": 0.0, "wait": 0.0, "problem": None}
+_me = None                 # the bot's own user id
+_threads = {}              # {message: (how its thread was when it was read, the links in it)}
+_kept = {"links": {}, "newest": 0.0, "whole": 0.0, "looked": 0.0, "wait": 0.0, "rest": 0.0, "problem": None}
 
 _NOT_THERE = "The Evaluate PR bot isn't in the channel. Someone has to invite it."
 _NO_TOKEN = "Slack doesn't accept the bot's token."
@@ -103,6 +107,36 @@ def _links(m):
             for owner, repo, number in found if owner.lower() == github.org().lower()}
 
 
+def _add(links, more):
+    """A PR that was linked to more than once counts from the last time on."""
+    for key, this in more.items():
+        links[key] = max(links.get(key, this), this)
+
+
+def _thread(m):
+    """The links that others than the bot have posted in the thread of a message. Slack is asked only when it has changed."""
+    global _me
+    if not m.get("reply_users"):
+        return {}
+    _me = _me or _call("auth.test")["user_id"]
+    if set(m["reply_users"]) == {_me}:
+        return {}
+    now, (before, links) = (m.get("latest_reply"), m.get("reply_count")), _threads.get(m["ts"], (None, {}))
+    if now != before and time.time() >= _kept["rest"]:
+        try:
+            got = _call("conversations.replies", channel=os.environ["SLACK_CHANNEL"], ts=m["ts"], limit=1000)
+        except Problem as e:                    # that must not stop the channel; threads are tried again later
+            log.warning("slack: a thread can't be read: %s", e)
+            _kept["rest"] = time.time() + max(e.wait, _WHOLE / 2)
+            return links
+        links = {}
+        for r in got["messages"]:
+            if r.get("user") != _me:
+                _add(links, _links(r))
+        _threads[m["ts"]] = now, links
+    return links
+
+
 def _read(oldest):
     """(the links that were posted since then, when the newest message was written)"""
     links, newest, cursor = {}, 0.0, ""
@@ -110,8 +144,8 @@ def _read(oldest):
         got = _history(oldest, cursor)
         for m in got["messages"]:
             newest = max(newest, float(m["ts"]))
-            for key, this in _links(m).items():
-                links[key] = max(links.get(key, this), this)
+            _add(links, _links(m))
+            _add(links, _thread(m))
         cursor = (got.get("response_metadata") or {}).get("next_cursor")
         if not cursor:
             return links, newest
@@ -120,8 +154,9 @@ def _read(oldest):
 def posted():
     """
     {(repo in lower case, number): (when, the thread to reply in, the repo as they spelled it)} for the org's PRs that
-    were linked to in the channel in the last HOURS hours; the last time, when it was more than once. Replies in a
-    thread don't count. Asks Slack at most every EVERY seconds, and mostly only for what is new.
+    were linked to in the channel in the last HOURS hours, or in a thread that was started there since then; the last
+    time, when it was more than once. Asks Slack at most every EVERY seconds, and mostly only for new messages; what is
+    new in a thread is seen when the whole day is read.
     """
     with _lock:
         now, k = time.time(), _kept
@@ -137,9 +172,10 @@ def posted():
                 raise
             if whole:
                 k.update(links=links, whole=now)
+                for ts in [ts for ts in _threads if float(ts) < day]:
+                    del _threads[ts]
             else:
-                for key, this in links.items():
-                    k["links"][key] = max(k["links"].get(key, this), this)
+                _add(k["links"], links)
             k.update(newest=max(k["newest"], newest), looked=now, problem=None)
         return dict(k["links"])
 
@@ -152,4 +188,5 @@ def problem():
 def forget():
     """Read everything again at the next look."""
     with _lock:
-        _kept.update(links={}, newest=0.0, whole=0.0, looked=0.0, wait=0.0, problem=None)
+        _threads.clear()
+        _kept.update(links={}, newest=0.0, whole=0.0, looked=0.0, wait=0.0, rest=0.0, problem=None)

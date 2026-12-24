@@ -48,10 +48,11 @@ name, and only where GitHub lets them.
   merged in their name, under the rules shown next to the switches: into `uat`, every check green, none of the engine's
   gate rules, and not raised by them (commits of theirs in it are fine). Some of these everyone can change for
   themselves on the same page: which checks may fail, how big a PR may be, repos to leave out, PRs without checks, and
-  merging PRs with sensitive files once people have approved them. It doesn't matter
-  who posts a link, or with what: a person, an app or an AI assistant. Nothing else counts as asking: no review
-  requests, no replies in a thread. The bot says how it went in the thread under each link.
-- That takes seconds. The channel is read every three seconds, and up to eight PRs are looked at at the same time. A PR
+  merging PRs with sensitive files once people have approved them. Every link counts, whoever or whatever posts it: a
+  person, an app or an AI assistant, in the channel or in a thread of the last day. Nothing else does, a review request
+  for example. The bot says how it went in the thread under each link.
+- That takes seconds. The channel is read every three seconds (threads once a minute, when someone has written there),
+  and up to eight PRs are looked at at the same time. A PR
   waits 15 seconds after its last check, because one job of a workflow can be done before the next one starts; 50 when
   GitHub says that jobs are still to come. For PRs that wait for something, one small request asks about 50 of them.
 - A PR is never with two threads at once, nothing is approved or merged twice, and merges into one repo take turns.

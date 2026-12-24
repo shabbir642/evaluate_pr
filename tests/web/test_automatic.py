@@ -15,6 +15,7 @@ class Channel:
 
     def __init__(self):
         self.messages, self.reads, self.error, self.ahead = [], 0, None, 0.0
+        self.threads, self.thread_reads, self.thread_error, self.asked_who = [], [], None, 0
         self.replies, self.tries, self.refuses = [], 0, False
 
     def time(self):
@@ -30,18 +31,38 @@ class Channel:
     def post(self, *links, ago=30, **more):
         """Someone writes a message with links to PRs, given as "api/1"."""
         text = "please " + " ".join(f"<https://github.com/acme/{link.replace('/', '/pull/')}|a link>" for link in links)
-        self.messages.append({"type": "message", "user": "U1", "text": text, "ts": f"{time.time() - ago:.6f}", **more})
-        return self.messages[-1]
+        message = {"type": "message", "user": "U1", "text": text, "ts": f"{time.time() - ago:.6f}", **more}
+        (self.threads if "thread_ts" in more and "subtype" not in more else self.messages).append(message)
+        return message
+
+    def thread(self, m):
+        """What is under a message: what the bot has replied, and what people have written there."""
+        return [{"user": "UBOT", "ts": r["ts"], "text": r["text"], "thread_ts": m["ts"]} for r in self.replies if r["thread"] == m["ts"]] + [
+            r for r in self.threads if r["thread_ts"] == m["ts"]]
+
+    def with_thread(self, m):
+        """A message as Slack lists it: only that there are replies, and by whom."""
+        under = self.thread(m)
+        return {**m, "reply_count": len(under), "latest_reply": under[-1]["ts"], "reply_users": sorted({r["user"] for r in under})} if under else m
 
     def history(self, oldest, cursor):
         self.reads += 1
         if self.error:
             raise slack.Problem(self.error)
         found, start = [m for m in reversed(self.messages) if float(m["ts"]) >= oldest], int(cursor or 0)
-        return {"messages": found[start:start + 2], "response_metadata": {"next_cursor": str(start + 2) if start + 2 < len(found) else ""}}
+        return {"messages": [self.with_thread(m) for m in found[start:start + 2]], "response_metadata": {"next_cursor": str(start + 2) if start + 2 < len(found) else ""}}
 
-    def call(self, method, write):
-        """Slack takes what the bot writes."""
+    def call(self, method, write=None, **query):
+        """Slack shows a thread, or takes what the bot writes."""
+        if method == "auth.test":
+            self.asked_who += 1
+            return {"user_id": "UBOT"}
+        if method == "conversations.replies":
+            self.thread_reads.append(query["ts"])
+            if self.thread_error:
+                raise self.thread_error
+            parent = next(m for m in self.messages if m["ts"] == query["ts"])
+            return {"messages": [parent, *self.thread(parent)]}
         self.tries += 1
         if self.refuses:
             raise slack.Problem("Slack says: no.")
